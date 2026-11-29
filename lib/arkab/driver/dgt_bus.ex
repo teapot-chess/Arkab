@@ -38,7 +38,19 @@ defmodule Arkab.Driver.DgtBus do
   up to a second and a half of it, and is thrown away - then its version,
   then its whole board, then its memory ("from start", sent on as
   `{:history, events}`). The memory is asked for again when "what changed?"
-  says the board was switched off and on, or restarted itself.
+  says the board was switched off and on (0x6A), or carries the watchdog's
+  0x7C after a question the board did not answer.
+
+  The 0x7C on its own is not a restart. DGT's `dgtbrd13.h` says a watchdog
+  that times out writes 0x7C "and after that, the above described power-up
+  procedure takes place": three 0x7F, 0x6A and a scan of the pieces, which
+  is the 0x6A this driver acts on anyway. A firmware 4.2 board in a hall
+  (2026-11-29) wrote 0x7C, followed by 0x08, 287 times in a 3 kB memory,
+  every few moves, with one 0x6A in the lot and no missed question; each
+  one used to cost a re-read of the whole memory, 26 in 84 minutes, three
+  seconds of the line apiece. And the memory of a board that was heard all
+  along holds nothing new: in that recording each memory was exactly the
+  one before it plus the answers to "what changed?" in between.
 
   ## Its memory, one board at a time
 
@@ -48,6 +60,16 @@ defmodule Arkab.Driver.DgtBus do
   of them: twelve boards coming back at once are read back one after the
   other, while the moves on all twelve keep coming in. A memory that does
   not come back whole is asked for once more, then left unread.
+
+  Not in pieces, and not interleaved: "from start" has no offset or length,
+  so a memory is one answer, a millisecond a byte (some three seconds for
+  3 kB), and the loop is one wire that only one board may talk on. A
+  question written while it comes falls on top of it - and the one time
+  that was done (2026-10-12, a single-board command into a newer board's
+  memory) that question went unanswered and the board wrote 0x7C. The only way to a
+  shorter memory is 0x85, a start-of-game mark written into the board,
+  which this driver does not send (`Arkab.Dgt.Bus`). So the one remedy is
+  to read it only when it can hold something new.
 
   ## Why a dump as well
 
@@ -275,6 +297,9 @@ defmodule Arkab.Driver.DgtBus do
       clock: nil,
       connected?: false,
       misses: 0,
+      # A question went unanswered since the last answer to "what changed?":
+      # the board may have been away in between (`take/6`, `:restarted`).
+      gap?: false,
       # How long this board gets to begin an answer, when it has shown that
       # the loop's default is too short for it.
       reply_ms: nil,
@@ -716,7 +741,8 @@ defmodule Arkab.Driver.DgtBus do
   end
 
   # The board's whole memory since it was switched on: not news.
-  defp take(board, :flush, _message, _address, _t, _state), do: done(board, :flush)
+  defp take(board, :flush, _message, _address, _t, _state),
+    do: %{done(board, :flush) | gap?: false}
 
   # Its memory read back: sent on as it is, for whoever keeps the game.
   defp take(board, :history, {:from_start, data}, _address, _t, _state) do
@@ -755,14 +781,27 @@ defmodule Arkab.Driver.DgtBus do
       {:clock, _side, _ms}, board ->
         %{board | clock_at: t}
 
-      # It was off, or restarted itself: its picture is not ours any more,
+      # It was switched off and on (or its watchdog went off, which DGT says
+      # is followed by the same power-up): its picture is not ours any more,
       # and what it wrote down meanwhile is read back.
-      event, board when event in [:power_up, :restarted] ->
+      :power_up, board ->
         %{board | dump_at: t, todo: wants_history(board.todo), history_tries: 0}
+
+      # The watchdog's byte on its own. A board that answered every question
+      # since its last answer has nothing in its memory that "what changed?"
+      # did not already bring: re-reading it is three seconds of a line for
+      # nothing, and firmware 4 writes this byte every few moves. Only after
+      # a silence is it worth the read.
+      :restarted, %{gap?: true} = board ->
+        %{board | dump_at: t, todo: wants_history(board.todo), history_tries: 0}
+
+      :restarted, board ->
+        %{board | dump_at: t}
 
       _other, board ->
         board
     end)
+    |> Map.put(:gap?, false)
   end
 
   defp take(board, :clock, {:clock, clock}, _address, t, state) do
@@ -843,6 +882,7 @@ defmodule Arkab.Driver.DgtBus do
       board
       | misses: misses,
         missed: board.missed + 1,
+        gap?: true,
         dump_at: t,
         # The first question after a single-board command is swallowed by
         # an old board: asked again at once. After that, at leisure.

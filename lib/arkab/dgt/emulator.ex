@@ -285,7 +285,30 @@ defmodule Arkab.Dgt.Emulator do
     %{emu | journal: emu.journal <> written, memory: emu.memory <> written, sent: <<>>}
   end
 
+  @doc """
+  The watchdog went off, as `dgtbrd13.h` describes it: 0x7C, then the
+  power-up - three 0x7F, 0x6A and every piece it finds.
+  """
+  def watchdog(%__MODULE__{} = emu) do
+    emu = write_down(emu, <<0x7C, 0x7F, 0x7F, 0x7F>>)
+    power_up(emu)
+  end
+
+  @doc """
+  `bytes` written into the board's memory as it stands, for "what changed?"
+  and "from start": the marks a real firmware writes that no move makes,
+  such as the `7C 08` a firmware 4.2 board writes every few moves.
+  """
+  def write_down(%__MODULE__{} = emu, bytes) when is_binary(bytes),
+    do: %{emu | journal: emu.journal <> bytes, memory: emu.memory <> bytes}
+
   @doc "The same for one board of a loop."
+  def write_down(emulators, address, bytes) when is_list(emulators),
+    do: on(emulators, address, &{<<>>, write_down(&1, bytes)})
+
+  def watchdog(emulators, address) when is_list(emulators),
+    do: on(emulators, address, &{<<>>, watchdog(&1)})
+
   def set_board(emulators, address, board) when is_list(emulators),
     do: on(emulators, address, &set_board(&1, board))
 

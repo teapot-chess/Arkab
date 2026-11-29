@@ -187,7 +187,12 @@ defmodule Arkab.Dgt.Bus do
   #              clock answer are 01 32 12.)
   #   0x6A       the board was switched on
   #   0x6B-0x6F, 0x7A-0x7F  one-byte marks (0x6F a starting position, 0x7B
-  #              a start-of-game mark, 0x7C the board restarted itself).
+  #              a start-of-game mark, 0x7C EE_WATCHDOG_ACTION: per
+  #              dgtbrd13.h followed by the power-up (0x7F 0x7F 0x7F 0x6A
+  #              and a scan) when it really was a restart. Firmware 4.2
+  #              writes it, with an 0x08 after it, every few moves while
+  #              answering every question, so it is `:restarted` here and
+  #              a restart only for a driver that also missed the board).
   #              PUBLISHED, not seen to mean it: 0x6B end of the data, 0x6D
   #              the board stood empty, 0x7A a starting position the other
   #              way round. (06310's memory begins 7B 6D and then fills an

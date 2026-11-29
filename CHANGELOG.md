@@ -15,6 +15,12 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-11-29
+
+- [Fix] **A board on a loop is no longer re-read every time it clears its throat.** A firmware 4.2 board writes 0x7C into its memory every few moves, and the loop driver took each one for "I restarted" and read the whole memory back: 26 times in 84 minutes on a real hall, three seconds of the line apiece, during which no board on the loop was asked anything and the clocks stood still and then caught up. DGT's own header says a watchdog that really goes off writes 0x7C and then the power-up, 0x6A and all, which is what the driver already reads the memory for. So 0x7C on its own now asks for the memory only when the board missed a question since it was last asked what changed; a board heard all along has nothing in its memory that "what changed?" did not already deliver, and the recording agrees, byte for byte. Switched off and on, unplugged, lost and back, or silent for a poll or two: still read, as before.
+- [Change] **The emulator writes down what it is told again.** `write_down/2,3` puts arbitrary bytes into a fake board's memory, and `watchdog/1,2` goes off the way `dgtbrd13.h` describes. Its predecessor was removed in 0.7.6 for want of a test; the test arrived, as they do, the week after.
+- [Verified] **A memory still cannot be read in pieces.** "From start" has no offset or length, the loop is one wire, and the one question ever written into a board's memory answer cost that board a 0x7C. Reading it less often is the only cure on offer; reading it while the others are polled is not.
+
 ## [0.7.6] - 2026-11-25
 
 - [Removed] **The emulator's `write_memory/2`.** A way to scribble made-up bytes into a fake board's memory, kept for a test that was never written. Nothing called it, in this repo or in Alnasl, so it goes. The real boards are unaffected, and so is every protocol timing.

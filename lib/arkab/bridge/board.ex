@@ -289,6 +289,12 @@ defmodule Arkab.Bridge.Board do
   defp capture_event(:connected), do: {:status, :connected}
   defp capture_event(:disconnected), do: {:status, :disconnected}
   defp capture_event({:info, %{clock: false}}), do: {:clock, :off}
+
+  # It does not travel (`Arkab.Driver`), but a capture that goes quiet
+  # should say why.
+  defp capture_event({:line_lost, %{why: why, detail: detail}}),
+    do: {:note, "line lost (#{why}): #{detail}"}
+
   defp capture_event(event), do: event
 
   defp record(state, event) do

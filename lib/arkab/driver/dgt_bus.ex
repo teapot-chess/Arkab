@@ -98,6 +98,19 @@ defmodule Arkab.Driver.DgtBus do
   for ever. The first miss of each run is logged too, so that a log says
   which board missed which question.
 
+  ## A line that goes away
+
+  The port reports an error, a write fails, or the line's own process
+  dies (a USB adapter pulled or wedged, or the serial library giving up
+  on it: `Arkab.Transport.Uart`). Then every board on the loop is
+  `:disconnected`, hears `{:line_lost, %{why, detail}}`, and the port is
+  opened again after `retry_ms` (3 s), then twice and four times that
+  while it keeps failing, until a board answers. A warning in the log
+  says which. Each board is then met anew, its memory read back included,
+  so moves made while the line was down still arrive. Nothing about it
+  is a crash; a bus that stops with its line already gone says no
+  goodbye to it.
+
   ## A board nobody told us about
 
   Every `discover_ms` (10 s) each board that is answering is told to sit out
@@ -243,6 +256,11 @@ defmodule Arkab.Driver.DgtBus do
       port: port,
       transport: Keyword.get(opts, :transport) || Transport.for_port(port),
       handle: nil,
+      # The monitor on the line's process (`Transport.watch/1`).
+      watch: nil,
+      # Lines lost and opens failed since a board last answered: how long
+      # the next open waits (`Transport.retry_after/2`).
+      failures: 0,
       buffer: <<>>,
       # address => a board (see `new_board/2`)
       boards: %{},
@@ -374,6 +392,7 @@ defmodule Arkab.Driver.DgtBus do
          %{
            state
            | handle: handle,
+             watch: Transport.watch(handle),
              buffer: <<>>,
              waiting: nil,
              plan: [],
@@ -387,7 +406,8 @@ defmodule Arkab.Driver.DgtBus do
         for {_address, board} <- state.boards,
             do: Driver.emit(board.owner, board.id, {:info, %{error: inspect(reason)}})
 
-        Process.send_after(self(), :open, state.retry_ms)
+        state = %{state | failures: state.failures + 1}
+        Process.send_after(self(), :open, Transport.retry_after(state.retry_ms, state.failures))
         {:noreply, state}
     end
   end
@@ -470,6 +490,12 @@ defmodule Arkab.Driver.DgtBus do
 
   def handle_info({:no_answer, _stale}, state), do: {:noreply, state}
 
+  # The line's own process died: the adapter was pulled or hung, or the
+  # serial library gave up on it (`Arkab.Transport.Uart`). The boards are
+  # not lost over it: the line is.
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{watch: ref} = state),
+    do: {:noreply, drop(%{state | watch: nil}, Transport.exit_reason(reason))}
+
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     case Enum.find(state.boards, fn {_address, board} -> board.ref == ref end) do
       {address, _board} -> state |> remove(address) |> stop_when_empty(:noreply)
@@ -489,9 +515,14 @@ defmodule Arkab.Driver.DgtBus do
 
   @impl GenServer
   def terminate(_reason, %{handle: handle, transport: transport}) when handle != nil do
-    # Left as a program that expects single boards would like them.
+    # Left as a program that expects single boards would like them - if
+    # the line is still there to say it on. A transport that went away
+    # under us (2026-11-29: a UART already dead, and its `noproc` the
+    # last crash of three) is nothing to say goodbye to.
     transport.write(handle, Bus.command(:end_busmode, 0))
     transport.close(handle)
+  catch
+    :exit, _gone -> :ok
   end
 
   def terminate(_reason, _state), do: :ok
@@ -608,7 +639,8 @@ defmodule Arkab.Driver.DgtBus do
         state
         | waiting: nil,
           polls: state.polls + 1,
-          trips: keep([t - waiting.at | state.trips])
+          trips: keep([t - waiting.at | state.trips]),
+          failures: 0
       }
 
       board =
@@ -935,24 +967,49 @@ defmodule Arkab.Driver.DgtBus do
   defp stop_when_empty(state, :reply), do: {:reply, :ok, state}
   defp stop_when_empty(state, :noreply), do: {:noreply, state}
 
-  # The port itself is gone: every board on it is.
+  # The port itself is gone: every board on it is, until it opens again.
+  # Each board is met anew then - its memory read back included, so what
+  # was played while the line was down still arrives (`{:history, _}`).
   defp drop(%{handle: nil} = state, _reason), do: state
 
   defp drop(state, reason) do
-    if state.debug?, do: Logger.info("board bus #{state.port}: lost (#{inspect(reason)})")
+    if state.watch, do: Process.demonitor(state.watch, [:flush])
     state.transport.close(state.handle)
+
+    lost = Transport.lost(reason)
+    failures = state.failures + 1
+    retry = Transport.retry_after(state.retry_ms, failures)
+
+    Logger.warning(
+      "board bus #{state.port}: line lost - #{Transport.words(lost.why)} (#{lost.detail}) " <>
+        "Opening it again in #{retry} ms."
+    )
 
     boards =
       Map.new(state.boards, fn {address, board} ->
         if board.connected?, do: Driver.emit(board.owner, board.id, :disconnected)
+        Driver.emit(board.owner, board.id, {:line_lost, lost})
 
         {address,
          %{board | connected?: false, board: nil, misses: 0, todo: @met, history_tries: 0}}
       end)
 
     if state.waiting, do: Process.cancel_timer(state.waiting.timer)
-    Process.send_after(self(), :open, state.retry_ms)
-    %{state | handle: nil, boards: boards, waiting: nil, buffer: <<>>, plan: []}
+    Process.send_after(self(), :open, retry)
+
+    %{
+      state
+      | handle: nil,
+        watch: nil,
+        failures: failures,
+        boards: boards,
+        waiting: nil,
+        timed_out: nil,
+        buffer: <<>>,
+        plan: [],
+        # A memory that was on its way when the line went is not coming.
+        history_free_at: now()
+    }
   end
 
   # On to the next question. Without a timer when there is no pause: a

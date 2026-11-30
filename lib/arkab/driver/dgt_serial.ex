@@ -27,7 +27,12 @@ defmodule Arkab.Driver.DgtSerial do
      disconnected, the port is closed, and opening is retried every
      `retry_ms` (3 s) until the board is back. Three messages in a row that
      make no sense do the same - a second board plugged into the line later
-     is found that way.
+     is found that way. A line that goes away (the port reports an error, a
+     write fails, or the line's own process dies: a USB adapter pulled or
+     wedged, `Arkab.Transport.Uart`) is `{:line_lost, %{why, detail}}` and
+     a warning in the log as well, and is opened again after `retry_ms`,
+     then twice and four times that while it keeps failing, until the
+     board speaks.
   5. the first resync of each opening also asks for the board's memory
      (`ee_moves`, sent on as `{:history, events}`, see
      `Arkab.Dgt.Bus.history/1`): what it wrote down while nobody read it.
@@ -87,6 +92,11 @@ defmodule Arkab.Driver.DgtSerial do
       port: port,
       transport: Keyword.get(opts, :transport) || Transport.for_port(port),
       handle: nil,
+      # The monitor on the line's process (`Transport.watch/1`).
+      watch: nil,
+      # Lines lost and opens failed since the board last spoke: how long
+      # the next open waits (`Transport.retry_after/2`).
+      failures: 0,
       buffer: <<>>,
       board: nil,
       connected?: false,
@@ -125,6 +135,7 @@ defmodule Arkab.Driver.DgtSerial do
         state = %{
           state
           | handle: handle,
+            watch: Transport.watch(handle),
             buffer: <<>>,
             board: nil,
             last_dump: now(),
@@ -158,7 +169,8 @@ defmodule Arkab.Driver.DgtSerial do
       {:error, reason} ->
         if state.debug?, do: Logger.info("board #{state.port}: cannot open: #{inspect(reason)}")
         Driver.emit(state.owner, state.id, {:info, %{error: inspect(reason)}})
-        Process.send_after(self(), :open, state.retry_ms)
+        state = %{state | failures: state.failures + 1}
+        Process.send_after(self(), :open, Transport.retry_after(state.retry_ms, state.failures))
         {:noreply, state}
     end
   end
@@ -201,10 +213,15 @@ defmodule Arkab.Driver.DgtSerial do
     end
   end
 
+  # The line's own process died: the adapter was pulled or hung, or the
+  # serial library gave up on it (`Arkab.Transport.Uart`).
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{watch: ref} = state),
+    do: {:noreply, lost(%{state | watch: nil}, Transport.exit_reason(reason))}
+
   def handle_info(message, state) do
     case state.transport.message(message) do
       {:data, bytes} -> {:noreply, received(state, bytes)}
-      {:error, reason} -> {:noreply, drop(state, reason)}
+      {:error, reason} -> {:noreply, lost(state, reason)}
       nil -> {:noreply, state}
     end
   end
@@ -212,6 +229,9 @@ defmodule Arkab.Driver.DgtSerial do
   @impl GenServer
   def terminate(_reason, %{handle: handle, transport: transport}) when handle != nil do
     transport.close(handle)
+  catch
+    # A transport that went away under us is closed already.
+    :exit, _gone -> :ok
   end
 
   def terminate(_reason, _state), do: :ok
@@ -230,7 +250,7 @@ defmodule Arkab.Driver.DgtSerial do
     state =
       if Enum.any?(messages, &(not match?({:unknown, _, _}, &1))) and not state.connected? do
         Driver.emit(state.owner, state.id, :connected)
-        %{state | connected?: true}
+        %{state | connected?: true, failures: 0}
       else
         state
       end
@@ -364,7 +384,7 @@ defmodule Arkab.Driver.DgtSerial do
 
     case state.transport.write(state.handle, bytes) do
       :ok -> state
-      {:error, reason} -> drop(state, reason)
+      {:error, reason} -> lost(state, reason)
     end
   end
 
@@ -388,23 +408,54 @@ defmodule Arkab.Driver.DgtSerial do
     if state.debug?,
       do: Logger.info("board #{state.port}: a loop, #{inspect(addresses)} answer")
 
-    state.transport.close(state.handle)
+    state = let_go(state)
     if state.connected?, do: Driver.emit(state.owner, state.id, :disconnected)
     Driver.emit(state.owner, state.id, {:info, %{loop: addresses}})
     Process.send_after(self(), :open, state.loop_retry_ms)
-    %{state | handle: nil, connected?: false, board: nil, buffer: <<>>}
+    %{state | connected?: false, board: nil}
   end
 
-  # The line is gone: say so, close, and try again later.
-  defp drop(%{handle: nil} = state, _reason), do: state
-
+  # The board is gone (no whole board for too long, or nothing but noise):
+  # say so, close, and try again later.
   defp drop(state, reason) do
     if state.debug?, do: Logger.info("board #{state.port}: lost (#{inspect(reason)})")
-    state.transport.close(state.handle)
+    reopen(state, state.retry_ms)
+  end
+
+  # The line is gone - the port said so, a write failed, or the line's own
+  # process died: the same, said once in the log and to the owner
+  # (`{:line_lost, _}`), and tried again a little later each time it
+  # happens again before the board is heard. Opened again, the board's
+  # memory is read at the first resync as at any opening, so what was
+  # played meanwhile still arrives.
+  defp lost(%{handle: nil} = state, _reason), do: state
+
+  defp lost(state, reason) do
+    lost = Transport.lost(reason)
+    failures = state.failures + 1
+    retry = Transport.retry_after(state.retry_ms, failures)
+
+    Logger.warning(
+      "board #{state.port}: line lost - #{Transport.words(lost.why)} (#{lost.detail}) " <>
+        "Opening it again in #{retry} ms."
+    )
+
+    Driver.emit(state.owner, state.id, {:line_lost, lost})
+    reopen(%{state | failures: failures}, retry)
+  end
+
+  defp reopen(state, retry) do
+    state = let_go(state)
     if state.connected?, do: Driver.emit(state.owner, state.id, :disconnected)
     Driver.emit(state.owner, state.id, {:poll, :missed})
-    Process.send_after(self(), :open, state.retry_ms)
-    %{state | handle: nil, connected?: false, board: nil, buffer: <<>>}
+    Process.send_after(self(), :open, retry)
+    %{state | connected?: false, board: nil}
+  end
+
+  defp let_go(state) do
+    if state.watch, do: Process.demonitor(state.watch, [:flush])
+    state.transport.close(state.handle)
+    %{state | handle: nil, watch: nil, buffer: <<>>}
   end
 
   defp heard_at(%{history_until: until, last_rx: rx} = state)

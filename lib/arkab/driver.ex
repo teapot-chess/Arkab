@@ -10,6 +10,7 @@ defmodule Arkab.Driver do
   | `{:position, board}` | the WHOLE board as it reads now: a 64-tuple, a8 first (`Arkab.Board`). Sent on every change, and again whenever the driver re-reads the board |
   | `{:clock, %{white_ms, black_ms, running}}` | a clock reading; `running` is `:white`, `:black` or `:none`. Never sent by a board without a clock |
   | `:connected` / `:disconnected` | the board answers / has stopped answering |
+  | `{:line_lost, %{why, detail}}` | the line to the board went away and is being opened again: `why` is `:gone` (the cable or the USB adapter is out), `:not_answering` (the adapter, or the program between it and us, stopped answering) or `:stopped` (that program stopped); `detail` says exactly what, in English, for a log. `Arkab.Transport.words/1` says `why` in a sentence. Sent once per loss, after `:disconnected` if the board was connected; a board on a loop hears of its loop's line. Not carried by the bridge protocol |
   | `{:info, map}` | what the board says about itself: `:serial`, `:firmware`, `:battery` |
   | `{:poll, :ok \\| :missed}` | one question to the board was answered / was not - the signal quality |
   | `{:raw, :rx \\| :tx, binary}` | the bytes on the wire, for the capture file |

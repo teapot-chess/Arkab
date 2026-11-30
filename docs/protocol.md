@@ -67,7 +67,9 @@ JSON text frames, each an object with a `"type"`.
 - `e`: the driver event (`Arkab.Driver`), in the capture file's words where the capture format has a word for it: positions, clock readings, connected and disconnected, what a board says about itself (only the names in `Arkab.Protocol`'s list, so the server never makes a new atom), and polls.
 
 Raw serial bytes are never sent. They go to the bridge's own capture files
-while recording is on, and stay there. Successful polls are thinned to one
+while recording is on, and stay there. Neither is a lost serial line
+(`{:line_lost, _}`): the server hears `disconnected`, and the capture gets
+a note saying why. Successful polls are thinned to one
 a second; a missed poll is always sent. The answer that is sent carries `"n"`, how many answers it stands for (left out when 1), so a server can count answered against missed; a server that ignores `n` reads one per second, as before, and a bridge that never sends it reads as one.
 
 A board's memory read back travels as one event, `{"k": "hist", "h": [...]}`:

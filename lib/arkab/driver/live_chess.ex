@@ -2,12 +2,13 @@ defmodule Arkab.Driver.LiveChess do
   @moduledoc """
   One game of a DGT LiveChess export folder, read as a board: the game
   file of board `m` of the round being played (`Arkab.LiveChess`), looked
-  at once a second, and every position in it sent as a board would send
+  at (a stat every 100 ms, a read when its size or time changed, a full read
+  once a second), and every position in it sent as a board would send
   it - whole positions, clocks, `:connected` / `:disconnected`. The board
   is the PGN; nothing in the hall is asked anything.
 
   Options (string keys in `:options`): `"folder"`, `"game"` (the number
-  `m` of `game-m.pgn`) and `"step_ms"` (default #{300}). `:locate`, a
+  `m` of `game-m.pgn`) and `"step_ms"` (default #{150}). `:locate`, a
   function of no arguments that gives the game's file or `nil`, replaces
   the scan of the folder: the bridge gives one that asks the folder's
   `Arkab.LiveChess.Folder`, so that forty boards do not each scan it.
@@ -69,7 +70,11 @@ defmodule Arkab.Driver.LiveChess do
   alias Arkab.{Driver, LiveChess}
 
   @tick_ms 1_000
-  @step_ms 300
+  # How often the file is looked at - a stat, no more - between ticks. A
+  # change (a move, or both moves of a blitz pair at once) is read at once,
+  # not at the next second.
+  @watch_ms 100
+  @step_ms 150
   # Bigger than any game; smaller than anything that is not one.
   @max_bytes 2_000_000
 
@@ -90,6 +95,9 @@ defmodule Arkab.Driver.LiveChess do
       id: Keyword.fetch!(opts, :id),
       locate: locate,
       tick: Keyword.get(opts, :tick_ms, @tick_ms),
+      watch: Keyword.get(opts, :watch_ms, @watch_ms),
+      # {path, mtime, size} as last stat'ed by the watch.
+      stat: nil,
       step: positive(options["step_ms"], @step_ms),
       connected?: false,
       # The file being read and what it held when last read: {path, mtime, hash}.
@@ -114,6 +122,7 @@ defmodule Arkab.Driver.LiveChess do
     }
 
     send(self(), :tick)
+    Process.send_after(self(), :watch, state.watch)
     {:ok, state}
   end
 
@@ -124,6 +133,12 @@ defmodule Arkab.Driver.LiveChess do
   def handle_info(:tick, state) do
     Process.send_after(self(), :tick, state.tick)
     {:noreply, state |> read() |> facts() |> heartbeat()}
+  end
+
+  # Between ticks: stat the file, read it only when it moved.
+  def handle_info(:watch, state) do
+    Process.send_after(self(), :watch, state.watch)
+    {:noreply, watch(state)}
   end
 
   def handle_info(:step, state), do: {:noreply, step(%{state | stepping?: false})}
@@ -165,6 +180,20 @@ defmodule Arkab.Driver.LiveChess do
         else: load(state, path, seen, text)
     else
       _gone -> gone(state)
+    end
+  end
+
+  # sobelow_skip ["Traversal.FileModule"]
+  defp watch(state) do
+    with path when is_binary(path) <- state.locate.(),
+         {:ok, %{mtime: mtime, size: size}} <- File.stat(path, time: :posix) do
+      stat = {path, mtime, size}
+
+      if stat == state.stat,
+        do: state,
+        else: %{state | stat: stat} |> read() |> facts()
+    else
+      _gone -> %{state | stat: nil}
     end
   end
 

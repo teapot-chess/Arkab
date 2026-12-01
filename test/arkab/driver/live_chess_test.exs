@@ -256,6 +256,26 @@ defmodule Arkab.Driver.LiveChessTest do
     assert next_event() == {:position, board_after(~w(e4))}
   end
 
+  test "a move added to the file is read when the file changes, not at the next tick", %{
+    root: root,
+    dir: dir
+  } do
+    path =
+      LiveChessFolder.round(dir, 1, [{1, LiveChessFolder.pgn(Enum.take(@four, 1))}])
+      |> Path.join("game-1.pgn")
+
+    # The tick is a minute away: only the watch can notice the file.
+    start(root, tick_ms: 60_000, watch_ms: 10)
+    assert next_event() == :connected
+    assert {:history, _} = next_event()
+    assert next_event() == {:position, board_after(~w(e4))}
+
+    # Both moves of a blitz pair arrive at once.
+    File.write!(path, LiveChessFolder.pgn(Enum.take(@four, 3)))
+    assert next_event(1_000) == {:position, board_after(~w(e4 e5))}
+    assert next_event(1_000) == {:position, board_after(~w(e4 e5 Nf3))}
+  end
+
   test "the bridge's own lookup replaces the scan", %{dir: dir} do
     path =
       LiveChessFolder.round(dir, 1, [{1, LiveChessFolder.pgn([])}]) |> Path.join("game-1.pgn")

@@ -15,6 +15,8 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+- [Fix] A LiveChess game file is read as soon as it changes, not at the next second: the file's size and time are looked at every 100 ms and the file is read when they move. The positions of moves found together (both moves of a blitz or rapid pair) now go out 150 ms apart instead of 300 ms, the one-second read stays as the safety net.
+
 ## [0.7.8] - 2026-11-30
 
 - [Fix] **A serial adapter that gives up is a lost line, not three crashes.** On a hall's Pi one bad USB moment produced, in order: the serial library's process exiting with `:port_timed_out` because its helper program did not answer a write; the same library dying of a `FunctionClauseError` in its own `handle_info/2` on a message from its helper's port it has no clause for; and the loop driver, which had ignored the first two, writing its goodbye to a UART that was no longer there and crashing on `noproc` in `terminate/2`. The UART is no longer linked to whoever opened it, so its death takes nobody with it; drivers watch it instead, and a write or close on a dead or stuck one returns rather than exits. Both drivers now treat any of this as the line gone: the boards are disconnected, the port is opened again after 3 s, then 6, then 12 while it keeps failing, and each board is met anew, memory included, so moves made while the line was down still arrive. A write is given two seconds instead of five, which is plenty for a handful of bytes and long enough to notice that nobody is taking them.

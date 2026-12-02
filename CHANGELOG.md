@@ -15,6 +15,8 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+## [0.7.9] - 2026-12-02
+
 - [Fix] A LiveChess game file is read as soon as it changes, not at the next second: the file's size and time are looked at every 100 ms and the file is read when they move. The positions of moves found together (both moves of a blitz or rapid pair) now go out 150 ms apart instead of 300 ms, the one-second read stays as the safety net.
 
 ## [0.7.8] - 2026-11-30

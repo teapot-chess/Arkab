@@ -31,10 +31,9 @@ name: Build and release
 # network on purpose.)
 
 on:
-  # Off until December 2026 - restore these triggers to re-enable:
-  # push:
-  #   branches: ["main"]
-  #   tags: ["v*"]
+  push:
+    branches: ["main"]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       mac_only:

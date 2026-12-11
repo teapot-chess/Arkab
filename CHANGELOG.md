@@ -15,6 +15,8 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+- [Security] yaml_elixir 2.13.0 (EEF-CVE-2026-140436), Phoenix 1.8.18 and LiveView 1.2.16 (EEF-CVE-2026-144442). The build had been refusing to pass since 12-05; it was right.
+
 ## [0.7.9] - 2026-12-02
 
 - [Fix] A LiveChess game file is read as soon as it changes, not at the next second: the file's size and time are looked at every 100 ms and the file is read when they move. The positions of moves found together (both moves of a blitz or rapid pair) now go out 150 ms apart instead of 300 ms, the one-second read stays as the safety net.

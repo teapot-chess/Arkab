@@ -30,14 +30,16 @@ defmodule Arkab.Bridge.Link do
 
   require Logger
 
-  alias Arkab.Bridge.{Ports, Store}
+  alias Arkab.Bridge.{Join, Ports, Store}
   alias Arkab.Protocol
 
   @window 1_000
   @batch 200
   @ping_ms 25_000
   @dead_ms 75_000
+  @handshake_timeout_ms 15_000
   @max_backoff_ms 30_000
+  @failover_after 2
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -69,6 +71,12 @@ defmodule Arkab.Bridge.Link do
     :exit, _reason -> :ok
   end
 
+  @doc "Applies ±25% random jitter to a reconnect backoff in milliseconds."
+  def jitter_backoff(ms) when is_integer(ms) and ms > 0 do
+    factor = 0.75 + :rand.uniform() * 0.5
+    max(1, round(ms * factor))
+  end
+
   # --- the process -------------------------------------------------------------
 
   @impl true
@@ -79,10 +87,16 @@ defmodule Arkab.Bridge.Link do
     {:ok, _} = Registry.register(Arkab.Bridge.Listeners, :boards, nil)
     send(self(), :connect)
 
+    handshake_timeout_ms =
+      Keyword.get(opts, :handshake_timeout_ms) ||
+        Application.get_env(:arkab, :link_handshake_timeout_ms, @handshake_timeout_ms)
+
     {:ok,
      %{
        id: id,
        server: nil,
+       active_url: nil,
+       failures_on_url: 0,
        conn: nil,
        ref: nil,
        websocket: nil,
@@ -94,7 +108,10 @@ defmodule Arkab.Bridge.Link do
        error: nil,
        backoff: 1_000,
        heard: now(),
-       boards_timer: nil
+       boards_timer: nil,
+       handshake_timer: nil,
+       handshake_ref: nil,
+       handshake_timeout_ms: handshake_timeout_ms
      }}
   end
 
@@ -106,7 +123,8 @@ defmodule Arkab.Bridge.Link do
        error: state.error,
        acked: state.acked,
        sent: state.sent,
-       behind: state.behind
+       behind: state.behind,
+       active_url: state.active_url
      }, state}
   end
 
@@ -120,12 +138,28 @@ defmodule Arkab.Bridge.Link do
   @impl true
   def handle_info(:connect, %{conn: nil} = state) do
     case Store.server(state.id) do
-      nil -> {:stop, :normal, state}
-      server -> {:noreply, connect(%{state | server: server, acked: server.acked})}
+      nil ->
+        {:stop, :normal, state}
+
+      server ->
+        active_url =
+          if state.active_url in [server.url, server.backup_url] and is_binary(state.active_url),
+            do: state.active_url,
+            else: server.url
+
+        {:noreply,
+         connect(%{state | server: server, active_url: active_url, acked: server.acked})}
     end
   end
 
   def handle_info(:connect, state), do: {:noreply, state}
+
+  def handle_info({:handshake_timeout, ref}, %{handshake_ref: ref, up?: false} = state) do
+    Logger.warning("arkab: handshake to #{state.active_url} timed out")
+    {:noreply, lost(%{state | handshake_timer: nil, handshake_ref: nil}, :handshake_timeout)}
+  end
+
+  def handle_info({:handshake_timeout, _stale}, state), do: {:noreply, state}
 
   def handle_info(:queued, %{up?: true} = state), do: {:noreply, pump(state)}
   def handle_info(:queued, state), do: {:noreply, state}
@@ -176,7 +210,8 @@ defmodule Arkab.Bridge.Link do
   # --- the socket --------------------------------------------------------------
 
   defp connect(state) do
-    uri = URI.parse(state.server.url)
+    url = state.active_url || state.server.url
+    uri = URI.parse(url)
     http = if uri.scheme == "wss", do: :https, else: :http
     ws = if uri.scheme == "wss", do: :wss, else: :ws
 
@@ -186,7 +221,21 @@ defmodule Arkab.Bridge.Link do
              transport_opts: [timeout: 10_000]
            ),
          {:ok, conn, ref} <- Mint.WebSocket.upgrade(ws, conn, uri.path || "/", []) do
-      %{state | conn: conn, ref: ref, upgrade: %{}, heard: now()}
+      state = cancel_handshake_timer(state)
+      h_ref = make_ref()
+
+      h_timer =
+        Process.send_after(self(), {:handshake_timeout, h_ref}, state.handshake_timeout_ms)
+
+      %{
+        state
+        | conn: conn,
+          ref: ref,
+          upgrade: %{},
+          heard: now(),
+          handshake_timer: h_timer,
+          handshake_ref: h_ref
+      }
     else
       {:error, reason} -> retry(state, reason)
       {:error, conn, reason} -> retry(%{state | conn: conn}, reason)
@@ -246,6 +295,12 @@ defmodule Arkab.Bridge.Link do
     close(Map.delete(state, :removed)) |> Map.put(:stopping, true)
   end
 
+  defp after_frames(%{redirect: new_url} = state) do
+    state = close(Map.delete(state, :redirect))
+    Process.send_after(self(), :connect, 50)
+    %{state | active_url: new_url, failures_on_url: 0, backoff: 1_000, error: nil}
+  end
+
   defp after_frames(%{lost: reason} = state), do: lost(Map.delete(state, :lost), reason)
   defp after_frames(state), do: state
 
@@ -267,18 +322,42 @@ defmodule Arkab.Bridge.Link do
     # backup) is believed: what is still queued above its number is sent, and
     # the board state goes out again below. What was already pruned is gone,
     # and the status page says by how much the server is behind.
+    state = cancel_handshake_timer(state)
     behind = max(state.acked - seen, 0)
 
     if behind > 0,
-      do: Logger.warning("arkab: #{state.server.url} is behind by #{behind} events (restored?)")
+      do: Logger.warning("arkab: #{state.active_url} is behind by #{behind} events (restored?)")
 
     acked = if behind > 0, do: seen, else: max(state.acked, seen)
     if acked > state.server.acked, do: Store.ack(state.id, acked)
     Process.send_after(self(), :ping, @ping_ms)
 
-    %{state | up?: true, error: nil, backoff: 1_000, acked: acked, sent: acked, behind: behind}
+    %{
+      state
+      | up?: true,
+        error: nil,
+        backoff: 1_000,
+        failures_on_url: 0,
+        acked: acked,
+        sent: acked,
+        behind: behind
+    }
     |> send_boards()
     |> pump()
+  end
+
+  defp message(%{"type" => "redirect", "url" => new_url}, state) when is_binary(new_url) do
+    case Join.parse_socket_url(new_url) do
+      {:ok, normalized} ->
+        Logger.info("arkab: #{state.active_url} redirected to #{normalized}")
+        Store.update_server_url(state.id, normalized)
+        server = %{state.server | url: normalized}
+        Map.put(%{state | server: server}, :redirect, normalized)
+
+      {:error, reason} ->
+        Logger.warning("arkab: ignored invalid redirect URL #{inspect(new_url)} (#{reason})")
+        state
+    end
   end
 
   defp message(%{"type" => "ack", "seq" => seq}, state) when is_integer(seq) do
@@ -384,8 +463,17 @@ defmodule Arkab.Bridge.Link do
   # --- losing it ---------------------------------------------------------------
 
   defp close(state) do
+    state = cancel_handshake_timer(state)
     if state.conn, do: Mint.HTTP.close(state.conn)
     %{state | conn: nil, websocket: nil, ref: nil, up?: false}
+  end
+
+  defp cancel_handshake_timer(%{handshake_timer: nil} = state),
+    do: %{state | handshake_ref: nil}
+
+  defp cancel_handshake_timer(%{handshake_timer: timer} = state) do
+    Process.cancel_timer(timer)
+    %{state | handshake_timer: nil, handshake_ref: nil}
   end
 
   defp lost(%{stopping: true} = state, _reason), do: state
@@ -398,15 +486,47 @@ defmodule Arkab.Bridge.Link do
   defp retry(state, reason) do
     state = close(state)
     error = if reason == :refused, do: state.error, else: describe(reason)
-    Process.send_after(self(), :connect, state.backoff)
-    next = if state.backoff >= 60_000, do: 1_000, else: min(state.backoff * 2, @max_backoff_ms)
-    %{state | error: error, backoff: next}
+    {active_url, failures_on_url, switched?} = maybe_failover(state, reason)
+    delay = if switched?, do: jitter_backoff(1_000), else: jitter_backoff(state.backoff)
+    Process.send_after(self(), :connect, delay)
+
+    next =
+      cond do
+        switched? -> 2_000
+        state.backoff >= 60_000 -> 1_000
+        true -> min(state.backoff * 2, @max_backoff_ms)
+      end
+
+    %{
+      state
+      | error: error,
+        backoff: next,
+        active_url: active_url,
+        failures_on_url: failures_on_url
+    }
   end
+
+  defp maybe_failover(%{server: %{url: primary, backup_url: backup}} = state, reason)
+       when is_binary(backup) and backup != "" and backup != primary and reason != :refused do
+    failures = state.failures_on_url + 1
+
+    if failures >= @failover_after do
+      other = if state.active_url == backup, do: primary, else: backup
+      Logger.warning("arkab: failing over from #{state.active_url} to #{other}")
+      {other, 0, true}
+    else
+      {state.active_url || primary, failures, false}
+    end
+  end
+
+  defp maybe_failover(state, _reason),
+    do: {state.active_url || (state.server && state.server.url), state.failures_on_url + 1, false}
 
   defp describe(%{reason: reason}), do: describe(reason)
   defp describe(:econnrefused), do: "nobody answers at that address"
   defp describe(:nxdomain), do: "that address does not exist"
   defp describe(:timeout), do: "no answer in time"
+  defp describe(:handshake_timeout), do: "handshake timed out"
   defp describe(:closed), do: "the server closed the line"
   defp describe(:silent), do: "the server stopped answering"
   defp describe(other), do: inspect(other)

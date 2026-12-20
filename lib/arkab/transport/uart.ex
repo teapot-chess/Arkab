@@ -72,6 +72,13 @@ defmodule Arkab.Transport.Uart do
   # How long a UART is given to stop before it is killed.
   @stop_ms 1_000
 
+  # Pause between deasserting and reasserting RTS when toggling lines on reopen.
+  @toggle_ms 20
+
+  # ETS table remembering USB fingerprints and currently open raw devices for
+  # hotplug re-enumeration recovery (created on first use; no supervision needed).
+  @state_table :arkab_uart_state
+
   @doc """
   The serial library: `Circuits.UART`, unless `config :arkab, :uart_library`
   names a stand-in with the same functions (the tests do).
@@ -85,11 +92,8 @@ defmodule Arkab.Transport.Uart do
   @impl true
   def enumerate do
     if available?() do
-      library()
-      |> apply(:enumerate, [])
-      |> Enum.map(fn {port, info} ->
-        %{port: port, description: info[:description] || info[:manufacturer] || ""}
-      end)
+      enumerate_raw()
+      |> attach_stable_links(stable_links())
       |> one_per_device()
       |> Enum.sort_by(& &1.port)
     else
@@ -112,6 +116,231 @@ defmodule Arkab.Transport.Uart do
       )
 
       []
+  end
+
+  @doc """
+  Raw serial port entries from `Circuits.UART.enumerate/0`, including USB
+  metadata (`vendor_id`, `product_id`, `serial_number`) when reported.
+  """
+  def enumerate_raw do
+    if available?() do
+      library()
+      |> apply(:enumerate, [])
+      |> Enum.map(fn {port, info} ->
+        %{
+          port: port,
+          device: port,
+          description: info[:description] || info[:manufacturer] || "",
+          vendor_id: info[:vendor_id],
+          product_id: info[:product_id],
+          serial_number: info[:serial_number]
+        }
+      end)
+    else
+      []
+    end
+  end
+
+  @doc """
+  On Linux, reads `/dev/serial/by-path` and `/dev/serial/by-id` symlinks and
+  returns `%{resolved_device => %{by_path: path | nil, by_id: path | nil}}`.
+  Returns `%{}` where those directories do not exist.
+  """
+  def stable_links(serial_root \\ "/dev/serial") do
+    by_path = read_link_dir(Path.join(serial_root, "by-path"))
+    by_id = read_link_dir(Path.join(serial_root, "by-id"))
+
+    devices = MapSet.union(MapSet.new(Map.keys(by_path)), MapSet.new(Map.keys(by_id)))
+
+    Map.new(devices, fn device ->
+      {device, %{by_path: Map.get(by_path, device), by_id: Map.get(by_id, device)}}
+    end)
+  end
+
+  defp read_link_dir(dir) do
+    case File.ls(dir) do
+      {:ok, names} ->
+        names
+        |> Enum.sort()
+        |> Enum.reduce(%{}, fn name, acc ->
+          link = Path.join(dir, name)
+
+          case File.read_link(link) do
+            {:ok, target} ->
+              resolved = Path.expand(target, dir)
+              Map.put_new(acc, resolved, link)
+
+            {:error, _} ->
+              acc
+          end
+        end)
+
+      {:error, _} ->
+        %{}
+    end
+  end
+
+  @doc """
+  Enriches raw enumerated ports with Linux `/dev/serial/by-path` and
+  `/dev/serial/by-id` links. Prefers `by-path` (then `by-id`) as `:port` when
+  present, keeping the raw device path as fallback and in `:device`.
+  """
+  def attach_stable_links(ports, links) when is_map(links) do
+    Enum.map(ports, fn entry ->
+      device = Map.get(entry, :device, entry.port)
+      link = Map.get(links, device, %{})
+      by_path = Map.get(link, :by_path)
+      by_id = Map.get(link, :by_id)
+      preferred = by_path || by_id || device
+
+      entry
+      |> Map.put(:port, preferred)
+      |> Map.put(:device, device)
+      |> Map.put(:by_path, by_path)
+      |> Map.put(:by_id, by_id)
+    end)
+  end
+
+  @doc """
+  Resolves a `/dev/serial/by-path/...` or `/dev/serial/by-id/...` symlink to its
+  real `/dev/tty*` device path, returning `port` unchanged when it is not a
+  symlink or cannot be resolved.
+  """
+  def resolve_device(port) when is_binary(port) do
+    case File.read_link(port) do
+      {:ok, target} -> Path.expand(target, Path.dirname(port))
+      {:error, _} -> port
+    end
+  end
+
+  @doc """
+  Returns true when `port_a` and `port_b` refer to the same serial device
+  (directly, via symlink resolution, or via enumerated `device`/`by_path`/`by_id`).
+  """
+  def same_port?(port_a, port_b) when is_binary(port_a) and is_binary(port_b) do
+    port_a == port_b or resolve_device(port_a) == resolve_device(port_b)
+  end
+
+  def same_port?(port, %{port: ep} = entry) when is_binary(port) do
+    resolved = resolve_device(port)
+
+    port in [ep, Map.get(entry, :device), Map.get(entry, :by_path), Map.get(entry, :by_id)] or
+      resolved == Map.get(entry, :device, ep)
+  end
+
+  def same_port?(_a, _b), do: false
+
+  @doc "True for Linux USB serial device paths (`/dev/ttyUSB*`, `/dev/ttyACM*`, `/dev/serial/by-*`)."
+  def usb_serial_port?(port) when is_binary(port) do
+    String.starts_with?(port, "/dev/ttyUSB") or
+      String.starts_with?(port, "/dev/ttyACM") or
+      String.starts_with?(port, "/dev/serial/by-")
+  end
+
+  def usb_serial_port?(_), do: false
+
+  @doc """
+  Finds a replacement raw device for a missing `port` (e.g. after a USB hub
+  brownout re-enumerated `/dev/ttyUSB0` as `/dev/ttyUSB1`).
+
+  Matching priority among unused candidate USB serial ports:
+  1. Same `/dev/serial/by-path`
+  2. Same `/dev/serial/by-id` or non-empty USB `serial_number`
+  3. Unique `{vendor_id, product_id}` match
+  4. Single unused `/dev/ttyUSB*` or `/dev/ttyACM*` replacement
+  """
+  def match_replacement(port, fingerprint, candidates, active_devices \\ MapSet.new()) do
+    unused =
+      Enum.filter(candidates, fn c ->
+        dev = Map.get(c, :device, c.port)
+        usb_serial_port?(dev) and dev != port and not MapSet.member?(active_devices, dev)
+      end)
+
+    fp = fingerprint || %{}
+
+    with nil <- match_by_key(unused, :by_path, fp[:by_path]),
+         nil <- match_by_key(unused, :by_id, fp[:by_id]),
+         nil <- match_by_key(unused, :serial_number, fp[:serial_number]),
+         nil <- match_by_usb_ids(unused, fp[:vendor_id], fp[:product_id]) do
+      case unused do
+        [single] -> Map.get(single, :device, single.port)
+        _other -> nil
+      end
+    end
+  end
+
+  defp match_by_key(_unused, _key, value) when value in [nil, ""], do: nil
+
+  defp match_by_key(unused, key, value) do
+    case Enum.find(unused, &(Map.get(&1, key) == value)) do
+      nil -> nil
+      found -> Map.get(found, :device, found.port)
+    end
+  end
+
+  defp match_by_usb_ids(_unused, vid, pid) when is_nil(vid) or is_nil(pid), do: nil
+
+  defp match_by_usb_ids(unused, vid, pid) do
+    case Enum.filter(unused, &(&1[:vendor_id] == vid and &1[:product_id] == pid)) do
+      [single] -> Map.get(single, :device, single.port)
+      _none_or_ambiguous -> nil
+    end
+  end
+
+  @doc "Records the last known USB fingerprint for a configured port."
+  def remember_fingerprint(port, entry) when is_binary(port) and is_map(entry) do
+    table = state_table()
+
+    fp = %{
+      device: Map.get(entry, :device, port),
+      by_path: Map.get(entry, :by_path),
+      by_id: Map.get(entry, :by_id),
+      vendor_id: Map.get(entry, :vendor_id),
+      product_id: Map.get(entry, :product_id),
+      serial_number: Map.get(entry, :serial_number)
+    }
+
+    :ets.insert(table, {{:fp, port}, fp})
+    :ok
+  end
+
+  @doc "Returns the remembered USB fingerprint for `port`, or `nil`."
+  def fingerprint(port) when is_binary(port) do
+    case :ets.lookup(state_table(), {:fp, port}) do
+      [{_, fp}] -> fp
+      [] -> nil
+    end
+  end
+
+  defp state_table do
+    case :ets.whereis(@state_table) do
+      :undefined ->
+        try do
+          :ets.new(@state_table, [:named_table, :public, :set])
+        rescue
+          ArgumentError -> @state_table
+        end
+
+      tid ->
+        tid
+    end
+  end
+
+  defp track_open(pid, device) do
+    :ets.insert(state_table(), {{:open, pid}, device})
+    :ok
+  end
+
+  defp untrack_open(pid) do
+    :ets.delete(state_table(), {:open, pid})
+    :ok
+  end
+
+  defp active_devices do
+    :ets.match(state_table(), {{:open, :"$1"}, :"$2"})
+    |> Enum.reduce(MapSet.new(), fn [pid, dev], acc ->
+      if Process.alive?(pid), do: MapSet.put(acc, dev), else: acc
+    end)
   end
 
   @doc """
@@ -144,29 +373,105 @@ defmodule Arkab.Transport.Uart do
 
       Arkab.Transport.UartReports.install()
 
-      # Every UART process runs a helper program of its own, and a driver
-      # retries a port that will not open from the same process, over and
-      # over. A failed open used to keep its UART: one stray helper per try,
-      # four hundred and sixty-two of them by the next afternoon, and then a
-      # Mac with no processes left for anybody. A port that does not open
-      # takes its UART down with it - also when the open itself is what
-      # hung.
-      with {:ok, pid} <- start() do
-        case call(fn -> apply(library(), :open, [pid, port, settings]) end) do
-          :ok ->
-            power_line(library(), pid, port)
+      resolved = resolve_device(port)
+      reset_lines? = Keyword.get(opts, :reset_lines, false)
 
-            # Its helper may have gone while its lines were set: that is a
-            # port that did not open.
-            if Process.alive?(pid), do: {:ok, pid}, else: {:error, :closed}
+      case open_device(port, resolved, settings, reset_lines?) do
+        {:ok, pid, opened_device} ->
+          track_open(pid, opened_device)
+          record_fingerprint_for(port, opened_device)
+          {:ok, pid}
 
-          failed ->
-            close(pid)
-            {:error, with({:error, reason} <- failed, do: reason)}
-        end
+        {:error, :enoent} = missing ->
+          maybe_recover_enoent(port, settings, reset_lines?, missing)
+
+        other ->
+          other
       end
     else
       {:error, :no_serial_library}
+    end
+  end
+
+  defp open_device(logical_port, device, settings, reset_lines?) do
+    # Every UART process runs a helper program of its own, and a driver
+    # retries a port that will not open from the same process, over and
+    # over. A failed open used to keep its UART: one stray helper per try,
+    # four hundred and sixty-two of them by the next afternoon, and then a
+    # Mac with no processes left for anybody. A port that does not open
+    # takes its UART down with it - also when the open itself is what
+    # hung.
+    with {:ok, pid} <- start() do
+      case call(fn -> apply(library(), :open, [pid, device, settings]) end) do
+        :ok ->
+          if reset_lines?,
+            do: toggle_lines(library(), pid, logical_port),
+            else: power_line(library(), pid, logical_port)
+
+          # Its helper may have gone while its lines were set: that is a
+          # port that did not open.
+          if Process.alive?(pid), do: {:ok, pid, device}, else: {:error, :closed}
+
+        failed ->
+          close(pid)
+          {:error, with({:error, reason} <- failed, do: reason)}
+      end
+    end
+  end
+
+  defp maybe_recover_enoent(port, settings, reset_lines?, missing) do
+    if usb_serial_port?(port) do
+      candidates =
+        try do
+          enumerate_raw() |> attach_stable_links(stable_links())
+        rescue
+          _ -> []
+        catch
+          _, _ -> []
+        end
+
+      case match_replacement(port, fingerprint(port), candidates, active_devices()) do
+        nil ->
+          missing
+
+        replacement ->
+          case open_device(port, replacement, settings, reset_lines?) do
+            {:ok, pid, opened_device} ->
+              Logger.warning(
+                "serial port #{port} disappeared (enoent); recovered on #{opened_device}"
+              )
+
+              track_open(pid, opened_device)
+              record_fingerprint_for(port, opened_device, candidates)
+              {:ok, pid}
+
+            {:error, _reason} ->
+              missing
+          end
+      end
+    else
+      missing
+    end
+  end
+
+  defp record_fingerprint_for(logical_port, opened_device, preloaded \\ nil) do
+    if usb_serial_port?(logical_port) or usb_serial_port?(opened_device) do
+      entries =
+        preloaded ||
+          try do
+            enumerate_raw() |> attach_stable_links(stable_links())
+          rescue
+            _ -> []
+          catch
+            _, _ -> []
+          end
+
+      case Enum.find(entries, &(Map.get(&1, :device, &1.port) == opened_device)) do
+        nil -> :ok
+        entry -> remember_fingerprint(logical_port, entry)
+      end
+    else
+      :ok
     end
   end
 
@@ -193,10 +498,28 @@ defmodule Arkab.Transport.Uart do
       uart_ref = Process.monitor(pid)
 
       receive do
-        {:DOWN, ^owner_ref, :process, _owner, _reason} -> stop(pid)
-        {:DOWN, ^uart_ref, :process, _pid, _reason} -> :ok
+        {:DOWN, ^owner_ref, :process, _owner, _reason} ->
+          untrack_open(pid)
+          stop(pid)
+
+        {:DOWN, ^uart_ref, :process, _pid, _reason} ->
+          untrack_open(pid)
+          :ok
       end
     end)
+  end
+
+  @doc """
+  Cleanly toggles DTR/RTS before reasserting RTS on / DTR off, used when
+  recovering a wedged serial line.
+  """
+  def toggle_lines(module, pid, port) do
+    for {line, on?} <- [{:set_dtr, false}, {:set_rts, false}] do
+      call(fn -> apply(module, line, [pid, on?]) end)
+    end
+
+    Process.sleep(@toggle_ms)
+    power_line(module, pid, port)
   end
 
   @doc """
@@ -250,6 +573,7 @@ defmodule Arkab.Transport.Uart do
   """
   @impl true
   def close(pid) do
+    untrack_open(pid)
     if Process.alive?(pid), do: call(fn -> apply(library(), :close, [pid]) end)
     stop(pid)
   end

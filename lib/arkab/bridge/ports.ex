@@ -45,6 +45,7 @@ defmodule Arkab.Bridge.Ports do
   alias Arkab.Driver.{DgtBus, DgtSerial, Replay}
   alias Arkab.LiveChess.Folder
   alias Arkab.Protocol
+  alias Arkab.Transport.Uart
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -251,7 +252,16 @@ defmodule Arkab.Bridge.Ports do
   defp add_source(state, source) do
     port = source_port(source)
 
-    if Enum.any?(state.sources, &(source_port(&1) == port)) do
+    already? =
+      Enum.any?(state.sources, fn existing ->
+        existing_port = source_port(existing)
+
+        existing_port == port or
+          (is_map_key(source, "port") and is_map_key(existing, "port") and
+             Uart.same_port?(existing_port, port))
+      end)
+
+    if already? do
       {:ok, state}
     else
       sources = state.sources ++ [source]
@@ -451,7 +461,7 @@ defmodule Arkab.Bridge.Ports do
   # --- what the servers are told ---------------------------------------------
 
   defp describe(state) do
-    read = MapSet.new(state.sources, &source_port/1)
+    read_ports = Enum.map(state.sources, &source_port/1)
 
     available =
       try do
@@ -463,14 +473,21 @@ defmodule Arkab.Bridge.Ports do
     ports =
       Enum.map(state.sources, fn source ->
         port = source_port(source)
-        found = Enum.find(available, &(&1.port == port))
+        found = Enum.find(available, &Uart.same_port?(port, &1))
+        if found && is_map_key(source, "port"), do: Uart.remember_fingerprint(port, found)
         description = source["folder"] || (found && found.description) || ""
-        %{port: port, description: description, read?: true}
+
+        %{
+          port: port,
+          description: description,
+          read?: true,
+          timing: bus_timing(port)
+        }
       end) ++
         for(
           found <- available,
-          not MapSet.member?(read, found.port),
-          do: %{port: found.port, description: found.description, read?: false}
+          not Enum.any?(read_ports, &Uart.same_port?(&1, found)),
+          do: %{port: found.port, description: found.description, read?: false, timing: nil}
         )
 
     boards =
@@ -484,6 +501,20 @@ defmodule Arkab.Bridge.Ports do
       |> Enum.reject(&is_nil/1)
 
     %{ports: ports, boards: boards, recording?: Arkab.Bridge.recording?()}
+  end
+
+  defp bus_timing(port) do
+    case DgtBus.whereis(port) do
+      nil ->
+        nil
+
+      pid ->
+        try do
+          DgtBus.timing(pid)
+        catch
+          :exit, _reason -> nil
+        end
+    end
   end
 
   defp changed(state) do

@@ -38,9 +38,22 @@ defmodule Arkab.Bridge.Join do
       case Req.post(url, options) do
         {:ok, %{status: 200, body: %{"key" => key, "socket" => socket} = body}}
         when is_binary(key) and is_binary(socket) ->
+          backup_url =
+            case body["backup_url"] do
+              raw when is_binary(raw) ->
+                case parse_socket_url(raw) do
+                  {:ok, url} -> url
+                  {:error, _} -> nil
+                end
+
+              _ ->
+                nil
+            end
+
           {:ok,
            %{
              url: socket_url(uri, socket),
+             backup_url: backup_url,
              key: key,
              name: body["server"] || uri.host,
              owner?: body["owner"] == true
@@ -105,6 +118,38 @@ defmodule Arkab.Bridge.Join do
   defp private_ip?({a, _, _, _, _, _, _, _}) when a in 0xFC00..0xFDFF, do: true
   defp private_ip?({a, _, _, _, _, _, _, _}) when a in 0xFE80..0xFEBF, do: true
   defp private_ip?(_ip), do: false
+
+  @doc """
+  Validates and normalizes a WebSocket server URL (`ws://`, `wss://`, or
+  `http://`/`https://` converted to `ws`/`wss`). Plain `ws` is accepted only
+  for private hosts (`private_host?/1`).
+  """
+  def parse_socket_url(url) when is_binary(url) do
+    case URI.new(String.trim(url)) do
+      {:ok, %URI{scheme: scheme, host: host} = uri}
+      when scheme in ["ws", "wss", "http", "https"] and is_binary(host) and host != "" ->
+        ws_scheme = if scheme in ["wss", "https"], do: "wss", else: "ws"
+
+        if ws_scheme == "wss" or private_host?(host) do
+          path = if uri.path in [nil, ""], do: "/bridge/link", else: uri.path
+
+          {:ok,
+           URI.to_string(%URI{
+             scheme: ws_scheme,
+             host: host,
+             port: uri.port,
+             path: path
+           })}
+        else
+          {:error, :insecure}
+        end
+
+      _other ->
+        {:error, :invalid_url}
+    end
+  end
+
+  def parse_socket_url(_other), do: {:error, :invalid_url}
 
   # Where the socket is: the same host and port, ws for http, wss for https.
   defp socket_url(uri, path) do

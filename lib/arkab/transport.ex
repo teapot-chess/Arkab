@@ -86,12 +86,15 @@ defmodule Arkab.Transport do
     %{why: why(reason), detail: detail(reason)}
   end
 
-  defp why(reason) when reason in [:timeout, :port_timed_out, :eagain], do: :not_answering
+  defp why(reason) when reason in [:timeout, :port_timed_out, :eagain, :silent_bus],
+    do: :not_answering
+
   defp why({:stopped, _}), do: :stopped
   defp why(_posix_or_closed), do: :gone
 
   defp detail(:port_timed_out), do: "its helper program did not answer in time (port_timed_out)"
   defp detail(:timeout), do: "it did not answer in time"
+  defp detail(:silent_bus), do: "no bus response arrived before the silence timeout"
   defp detail(:closed), do: "it was gone already"
 
   defp detail({:stopped, {:unhandled, message}}),

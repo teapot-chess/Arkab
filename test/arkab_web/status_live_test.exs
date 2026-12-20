@@ -73,6 +73,64 @@ defmodule ArkabWeb.StatusLiveTest do
     assert Arkab.Bridge.Store.get("ports") == []
   end
 
+  test "serial ports can be added, rescanned, and removed locally and board diagnostics are shown" do
+    alias Arkab.Dgt.Emulator
+    alias Arkab.Transport.Fake
+
+    start_supervised!(
+      {Fake,
+       port: "FAKE-UI1",
+       device:
+         {Emulator,
+          Emulator.new(
+            serial: "09999",
+            clock: %{white_ms: 60_000, black_ms: 60_000, running: :white, battery_low?: true}
+          )}}
+    )
+
+    {:ok, view, _html} = live(build_conn(), "/")
+    assert has_element?(view, "#add-port-FAKE-UI1")
+
+    view |> element("#add-port-FAKE-UI1") |> render_click()
+    assert has_element?(view, "#rescan-port-FAKE-UI1")
+    assert has_element?(view, "#remove-port-FAKE-UI1")
+
+    # Wait for the fake board to report poll stats.
+    deadline = System.monotonic_time(:millisecond) + 8_000
+
+    Enum.reduce_while(Stream.repeatedly(fn -> :tick end), nil, fn _, _ ->
+      send(view.pid, :refresh)
+      html = render(view)
+
+      if html =~ "board-polls-FAKE-UI1" do
+        {:halt, :ok}
+      else
+        if System.monotonic_time(:millisecond) > deadline,
+          do: flunk("diagnostics did not appear in time: #{html}")
+
+        Process.sleep(100)
+        {:cont, nil}
+      end
+    end)
+
+    # Simulate low clock battery and a transport error reported by the driver.
+    board_pid = Arkab.Bridge.Board.whereis("FAKE-UI1")
+    send(board_pid, {:driver, "FAKE-UI1", {:info, %{clock_battery_low: true, error: ":eio"}}})
+    _ = :sys.get_state(board_pid)
+    send(view.pid, :refresh)
+
+    assert has_element?(view, "#board-battery-FAKE-UI1", "Clock battery low")
+    assert has_element?(view, "#board-error-FAKE-UI1", ":eio")
+    assert has_element?(view, "#board-polls-FAKE-UI1", "ok")
+
+    # Local rescan and remove buttons work.
+    view |> element("#rescan-port-FAKE-UI1") |> render_click()
+    assert has_element?(view, "#port-FAKE-UI1")
+
+    view |> element("#remove-port-FAKE-UI1") |> render_click()
+    assert has_element?(view, "#add-port-FAKE-UI1")
+  end
+
   test "a newer version is offered, with its size, and Later puts it away" do
     Arkab.Updates.Checker.put(%{
       version: "9.9.9",

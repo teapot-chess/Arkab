@@ -15,6 +15,15 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+## [0.7.11] - 2026-12-20
+
+- [Feature] **Stable Linux USB serial identity and hotplug re-enumeration recovery.** `Arkab.Transport.Uart` resolves `/dev/serial/by-path` and `/dev/serial/by-id` symlinks on Linux (keeping raw device fallback where symlinks are absent) and tracks USB fingerprints per port. When a configured `/dev/ttyUSB*` or `/dev/ttyACM*` disappears (`:enoent`) after a USB hub brownout, Arkab scans for a newly appeared matching serial port (by `by-path`, `by-id`/serial number, unique USB vendor/product ID, or single-adapter replacement) and reopens it automatically.
+- [Fix] **`DgtBus` recovers from silent RX wedges and bus-mode loss.** `Arkab.Driver.DgtBus` tracks `last_rx_ms` on every valid bus response; if no response arrives for `silence_reopen_ms` (default 15 s), it drops and reopens the UART, toggles DTR/RTS cleanly, and re-sends `to_busmode` with jittered exponential backoff (2 s to 30 s).
+- [Feature] **WebSocket handshake timeout, jittered reconnect backoff, failover backup URL, and redirect support.** `Arkab.Bridge.Link` enforces a 15 s handshake timeout from upgrade to `welcome`, adds ±25% random jitter to reconnect backoff (1 s to 30 s), supports an optional per-server `backup_url` for automatic failover, and handles server-sent `redirect` frames without resetting `acked`.
+- [Change] **SQLite WAL `synchronous = NORMAL` and ACK retention floor.** `Arkab.Bridge.Store` switches to `PRAGMA synchronous = NORMAL` to reduce SD-card write wear while preserving WAL crash safety, and keeps a retention floor of the latest 200 ACKed events and 120 seconds before pruning so primary failover inside a replication window still resends recent moves.
+- [Feature] **Local serial port controls and board diagnostics on `StatusLive`.** Shows per-port loop cycle time, per-board poll answered/missed counters, a low clock-battery warning badge, and the last serial/transport error. Adds local Rescan, Add, and Remove serial port buttons on `StatusLive`.
+- [Fix] **Reduce `alnasl-setup` polling on Pi 3.** `StatusLive` fetches box state on mount, while an upgrade is in progress, on manual refresh, or on a 10-minute interval instead of every 5 seconds so `alnasl-setup.service` can idle-retire on 1 GB boards.
+
 ## [0.7.10] - 2026-12-20
 
 - [Security] Dependency security updates: `yaml_elixir` 2.13.0 (EEF-CVE-2026-140436), `decimal` 3.2.1 (EEF-CVE-2026-137152), `hpax` 1.1.1 (EEF-CVE-2026-129527, -139970, -144493), `mint` 1.12.1 (EEF-CVE-2026-144982 and five others), `phoenix` 1.8.19, `phoenix_live_view` 1.2.18 (EEF-CVE-2026-144442, -147458, -144882), `plug` 1.20.6, `bandit` 1.16.0 and `websock` 0.5.4.

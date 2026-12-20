@@ -35,6 +35,9 @@ defmodule Arkab.FakeServer.Socket do
         reason = if Map.get(server, :revoked, false), do: "revoked", else: "key"
         {:push, {:text, Protocol.encode(Protocol.refused(reason))}, state}
 
+      not Map.get(server, :welcome?, true) ->
+        {:ok, state}
+
       true ->
         {:push, {:text, Protocol.encode(Protocol.welcome(server.seen, "fake"))},
          %{state | hello?: true}}

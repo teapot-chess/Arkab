@@ -295,8 +295,9 @@ defmodule Arkab.Protocol do
     end
   end
 
-  defp event(%{"k" => "clk"} = line) do
-    reading = %{white_ms: line["w"], black_ms: line["b"], running: side(line["r"], :none)}
+  defp event(%{"k" => "clk", "w" => w, "b" => b} = line)
+       when is_integer(w) and w >= 0 and is_integer(b) and b >= 0 do
+    reading = %{white_ms: w, black_ms: b, running: side(line["r"], :none)}
 
     reading =
       case side(line["l"], nil) do
@@ -317,7 +318,8 @@ defmodule Arkab.Protocol do
   defp event(%{"k" => "poll", "v" => "ok"}), do: {:ok, {:poll, :ok}}
   defp event(%{"k" => "poll", "v" => "missed"}), do: {:ok, {:poll, :missed}}
 
-  defp event(%{"k" => direction, "h" => hex}) when direction in ["rx", "tx"] do
+  defp event(%{"k" => direction, "h" => hex})
+       when direction in ["rx", "tx"] and is_binary(hex) do
     case Base.decode16(hex, case: :mixed) do
       {:ok, bytes} -> {:ok, {:raw, String.to_existing_atom(direction), bytes}}
       :error -> :error
@@ -327,7 +329,13 @@ defmodule Arkab.Protocol do
   defp event(%{"k" => "info", "i" => fields}) when is_map(fields) do
     {:ok,
      {:info,
-      for({k, v} <- fields, is_map_key(@info_names, k), into: %{}, do: {@info_names[k], v})}}
+      for(
+        {k, v} <- fields,
+        is_map_key(@info_names, k),
+        info_value?(@info_names[k], v),
+        into: %{},
+        do: {@info_names[k], v}
+      )}}
   end
 
   # A memory read back is taken whole or not at all: one item that is not
@@ -367,6 +375,21 @@ defmodule Arkab.Protocol do
     do: {:ok, Map.fetch!(@mark_names, name)}
 
   defp history_event(_other), do: :error
+
+  defp info_value?(_key, nil), do: true
+
+  defp info_value?(key, v) when key in [:serial, :firmware, :battery, :trademark, :error],
+    do: is_binary(v)
+
+  defp info_value?(key, v) when key in [:bus_address, :loop_number],
+    do: is_integer(v) and v >= 0
+
+  defp info_value?(key, v) when key in [:clock, :clock_battery_low], do: is_boolean(v)
+
+  defp info_value?(:loop, v),
+    do: is_list(v) and Enum.all?(v, &(is_integer(&1) and &1 >= 0))
+
+  defp info_value?(_key, _v), do: false
 
   defp side("white", _default), do: :white
   defp side("black", _default), do: :black

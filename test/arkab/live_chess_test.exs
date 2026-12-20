@@ -48,6 +48,18 @@ defmodule Arkab.LiveChessTest do
 "
       assert {:ok, %{moves: ~w(e4 e5 Nf3)}} = Pgn.read(text)
     end
+
+    test "reads fractional seconds and mm:ss clocks" do
+      text = """
+      [Event "x"]
+
+      1. e4 {[%clk 0:05:12.3]} e5 {[%clk 0:00:09.85]} 2. Nf3 {[%clk 5:30]} Nc6 {[%clk 04:15.250]} 3. Bb5 {[%clk 1:2:3:4]} *
+      """
+
+      assert {:ok, game} = Pgn.read(text)
+      assert game.moves == ~w(e4 e5 Nf3 Nc6 Bb5)
+      assert game.clocks == [312_300, 9_850, 330_000, 255_250, nil]
+    end
   end
 
   describe "the folder" do

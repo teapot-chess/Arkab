@@ -15,6 +15,8 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+## [0.7.10] - 2026-12-20
+
 - [Security] Dependency security updates: `yaml_elixir` 2.13.0 (EEF-CVE-2026-140436), `decimal` 3.2.1 (EEF-CVE-2026-137152), `hpax` 1.1.1 (EEF-CVE-2026-129527, -139970, -144493), `mint` 1.12.1 (EEF-CVE-2026-144982 and five others), `phoenix` 1.8.19, `phoenix_live_view` 1.2.18 (EEF-CVE-2026-144442, -147458, -144882), `plug` 1.20.6, `bandit` 1.16.0 and `websock` 0.5.4.
 - [Fix] **LiveChess PGN `[%clk]` comments accept fractional seconds and `m:ss`.** Clocks written as `h:mm:ss.d`, `m:ss` or `m:ss.d` are read alongside `h:mm:ss` instead of being dropped.
 - [Fix] **Bridge wire decoding rejects malformed event fields instead of crashing.** Non-string raw hex fields, negative or non-integer clock times, and wrong-typed `info` values are refused or ignored rather than raising. Covered by fuzz tests across the DGT protocol, bus protocol, bridge protocol and PGN reader.

@@ -246,4 +246,28 @@ defmodule ArkabWeb.BoxTest do
     box(%{system: @system, mode: "master", upgrade: {400, %{"error" => "whatever"}}})
     assert Box.upgrade("v7") == {:error, :server_error}
   end
+
+  test "idle refresh ticks do not poll 127.0.0.1:4041 every 5 seconds; manual refresh does" do
+    box(%{system: Map.put(@system, "offer", nil), mode: "master"})
+    {:ok, view, _html} = live(build_conn(), "/")
+    settled(view)
+
+    # Drain the initial mount requests (GET /api/system and GET /api/mode).
+    assert_received {:req, "GET", "/api/system", _, _}
+    assert_received {:req, "GET", "/api/mode", _, _}
+
+    # 15 idle 1-second ticks must NOT poll the setup server.
+    for _ <- 1..15 do
+      send(view.pid, :refresh)
+      _ = render(view)
+    end
+
+    refute_received {:req, _, _, _, _}
+
+    # Manual refresh button fetches fresh box state on demand.
+    view |> element("#box-refresh") |> render_click()
+    settled(view)
+    assert_received {:req, "GET", "/api/system", _, _}
+    assert_received {:req, "GET", "/api/mode", _, _}
+  end
 end

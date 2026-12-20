@@ -25,7 +25,9 @@ defmodule Arkab.FakeServer do
           replies: [],
           boards: nil,
           owner: Keyword.get(opts, :owner, true),
-          ack?: true
+          ack?: true,
+          backup_url: Keyword.get(opts, :backup_url),
+          welcome?: Keyword.get(opts, :welcome?, true)
         }
       end)
 

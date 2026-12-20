@@ -28,6 +28,11 @@ li button { margin-left: auto; background: transparent; color: var(--bad); borde
 video { width: 100%; max-width: 24rem; border-radius: 8px; margin-top: .6rem; }
 .ok { color: var(--ok); }
 .error { color: var(--bad); }
+.badge { display: inline-block; padding: .1rem .45rem; border-radius: 6px; font-size: .8rem; font-weight: 600; }
+.badge.warn { background: #b45309; color: #fff; }
+.port-actions { margin-left: auto; display: inline-flex; gap: .35rem; flex-wrap: wrap; }
+li .port-actions button { margin-left: 0; }
+button.secondary, li button.secondary { background: transparent; color: var(--fg); border-color: var(--line); }
 
 ol { padding-left: 1.3rem; margin: .4rem 0 .8rem; }
 li ol, section p { margin: 0 0 .6rem; }

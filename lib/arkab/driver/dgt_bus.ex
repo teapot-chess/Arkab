@@ -150,6 +150,10 @@ defmodule Arkab.Driver.DgtBus do
     :clock_ms,
     :discover_ms,
     :history_gap_ms,
+    :retry_ms,
+    :silence_reopen_ms,
+    :silence_retry_ms,
+    :silence_max_retry_ms,
     :stranger
   ]
 
@@ -296,6 +300,12 @@ defmodule Arkab.Driver.DgtBus do
       discover_ms:
         Keyword.get(opts, :discover_ms) || Application.get_env(:arkab, :loop_discover_ms, 10_000),
       retry_ms: Keyword.get(opts, :retry_ms, 3_000),
+      silence_reopen_ms: Keyword.get(opts, :silence_reopen_ms, 15_000),
+      silence_retry_ms: Keyword.get(opts, :silence_retry_ms, 2_000),
+      silence_max_retry_ms: Keyword.get(opts, :silence_max_retry_ms, 30_000),
+      last_rx_ms: nil,
+      silence_timer: nil,
+      reset_lines?: false,
       # One board's memory at a time, and this long between two of them:
       # the others are asked what changed in between (`question/3`).
       history_gap_ms: Keyword.get(opts, :history_gap_ms, 500),
@@ -382,11 +392,17 @@ defmodule Arkab.Driver.DgtBus do
 
   @impl GenServer
   def handle_info(:open, %{handle: nil} = state) do
-    case state.transport.open(state.port, baud: Protocol.baud()) do
+    open_opts =
+      if state.reset_lines?,
+        do: [baud: Protocol.baud(), reset_lines: true],
+        else: [baud: Protocol.baud()]
+
+    case state.transport.open(state.port, open_opts) do
       {:ok, handle} ->
         state.transport.write(handle, Bus.to_busmode())
         # A question in the same breath as that byte gets lost.
         Process.send_after(self(), :poll, Loop.settle_ms())
+        t = now()
 
         {:noreply,
          %{
@@ -396,7 +412,10 @@ defmodule Arkab.Driver.DgtBus do
              buffer: <<>>,
              waiting: nil,
              plan: [],
-             discover_at: now() + first_look(state)
+             last_rx_ms: t,
+             silence_timer: schedule_silence_check(state.silence_reopen_ms),
+             reset_lines?: false,
+             discover_at: t + first_look(state)
          }}
 
       {:error, reason} ->
@@ -407,12 +426,44 @@ defmodule Arkab.Driver.DgtBus do
             do: Driver.emit(board.owner, board.id, {:info, %{error: inspect(reason)}})
 
         state = %{state | failures: state.failures + 1}
-        Process.send_after(self(), :open, Transport.retry_after(state.retry_ms, state.failures))
+
+        retry =
+          if state.reset_lines?,
+            do:
+              silence_retry_after(
+                state.silence_retry_ms,
+                state.silence_max_retry_ms,
+                state.failures
+              ),
+            else: Transport.retry_after(state.retry_ms, state.failures)
+
+        Process.send_after(self(), :open, retry)
         {:noreply, state}
     end
   end
 
   def handle_info(:open, state), do: {:noreply, state}
+
+  def handle_info(:silence_check, %{handle: nil} = state),
+    do: {:noreply, %{state | silence_timer: nil}}
+
+  def handle_info(:silence_check, %{silence_reopen_ms: ms} = state)
+      when is_integer(ms) and ms > 0 do
+    elapsed = now() - (state.last_rx_ms || now())
+
+    if elapsed >= ms do
+      Logger.warning(
+        "board bus #{state.port}: no bus response for #{elapsed} ms; reopening UART and re-entering bus mode"
+      )
+
+      {:noreply, drop(%{state | silence_timer: nil, reset_lines?: true}, :silent_bus)}
+    else
+      timer = schedule_silence_check(max(ms - elapsed, 50))
+      {:noreply, %{state | silence_timer: timer}}
+    end
+  end
+
+  def handle_info(:silence_check, state), do: {:noreply, %{state | silence_timer: nil}}
 
   # The next question.
   def handle_info(:poll, %{waiting: nil, handle: handle} = state) when handle != nil do
@@ -640,7 +691,8 @@ defmodule Arkab.Driver.DgtBus do
         | waiting: nil,
           polls: state.polls + 1,
           trips: keep([t - waiting.at | state.trips]),
-          failures: 0
+          failures: 0,
+          last_rx_ms: t
       }
 
       board =
@@ -668,10 +720,11 @@ defmodule Arkab.Driver.DgtBus do
     again(state)
     if state.debug?, do: Logger.info("board bus #{state.port}: a new board answers as #{address}")
     state.stranger.(state.port, address)
-    %{state | waiting: nil, strangers: MapSet.put(state.strangers, address)}
+    %{state | waiting: nil, strangers: MapSet.put(state.strangers, address), last_rx_ms: now()}
   end
 
-  defp answer({address, message}, state), do: stray(state, address, message)
+  defp answer({address, message}, state),
+    do: stray(%{state | last_rx_ms: now()}, address, message)
 
   # An answer nobody is waiting for. A ping from an address without a row
   # is a board that was plugged into the loop.
@@ -974,11 +1027,16 @@ defmodule Arkab.Driver.DgtBus do
 
   defp drop(state, reason) do
     if state.watch, do: Process.demonitor(state.watch, [:flush])
+    if state.silence_timer, do: Process.cancel_timer(state.silence_timer)
     state.transport.close(state.handle)
 
     lost = Transport.lost(reason)
     failures = state.failures + 1
-    retry = Transport.retry_after(state.retry_ms, failures)
+
+    retry =
+      if reason == :silent_bus,
+        do: silence_retry_after(state.silence_retry_ms, state.silence_max_retry_ms, failures),
+        else: Transport.retry_after(state.retry_ms, failures)
 
     Logger.warning(
       "board bus #{state.port}: line lost - #{Transport.words(lost.why)} (#{lost.detail}) " <>
@@ -1001,6 +1059,7 @@ defmodule Arkab.Driver.DgtBus do
       state
       | handle: nil,
         watch: nil,
+        silence_timer: nil,
         failures: failures,
         boards: boards,
         waiting: nil,
@@ -1011,6 +1070,21 @@ defmodule Arkab.Driver.DgtBus do
         history_free_at: now()
     }
   end
+
+  @doc """
+  Exponential backoff with ±25% jitter (`base..max_ms`) used when reopening a
+  bus after silence.
+  """
+  def silence_retry_after(base, max_ms, failures) do
+    exp = min(base * Integer.pow(2, max(failures - 1, 0)), max_ms)
+    factor = 0.75 + :rand.uniform() * 0.5
+    exp |> Kernel.*(factor) |> round() |> max(1) |> min(max_ms)
+  end
+
+  defp schedule_silence_check(ms) when is_integer(ms) and ms > 0,
+    do: Process.send_after(self(), :silence_check, ms)
+
+  defp schedule_silence_check(_ms), do: nil
 
   # On to the next question. Without a timer when there is no pause: a
   # timer of 1 ms is 16 ms on Windows, which is a whole answer.

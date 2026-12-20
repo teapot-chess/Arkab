@@ -21,8 +21,10 @@ defmodule Arkab.Bridge.Store do
   being written goes in one transaction, so a loop of twelve boards is a
   few fsyncs a second, not hundreds.
 
-  The file is WAL with `synchronous = FULL`: "written first" has to survive
-  the plug being pulled, as Alnasl's outbox does one level up.
+  The file is WAL with `synchronous = NORMAL`: WAL crash-safe while cutting
+  SD-card write wear on Raspberry Pi deployments. ACKed events are kept past a
+  retention floor (the latest 200 ACKed rows and 120 seconds) before pruning,
+  so a primary failover inside a replication window still resends recent moves.
 
   ## When the queue cannot be kept
 
@@ -56,6 +58,11 @@ defmodule Arkab.Bridge.Store do
   @soft_cap 200_000
   @hard_cap 1_000_000
 
+  # Retention floor for ACKed events so a primary crash inside Litestream's
+  # replication window still resends recent moves to a spare server.
+  @default_retain_count 200
+  @default_retain_ms 120_000
+
   # Which rows are clock readings (`Arkab.Protocol.event_fields/1`'s "clk").
   @clock_only ~s(e LIKE '%"k":"clk"%')
 
@@ -66,13 +73,15 @@ defmodule Arkab.Bridge.Store do
       board TEXT NOT NULL,
       t INTEGER NOT NULL,
       e TEXT NOT NULL,
-      at TEXT
+      at TEXT,
+      stored_at INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS servers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       url TEXT NOT NULL,
+      backup_url TEXT,
       key TEXT NOT NULL,
       name TEXT,
       owner INTEGER NOT NULL DEFAULT 0,
@@ -109,8 +118,11 @@ defmodule Arkab.Bridge.Store do
   @doc "Server `id` has everything up to `seq`. Rows every server has are deleted."
   def ack(server \\ __MODULE__, id, seq), do: GenServer.call(server, {:ack, id, seq})
 
-  @doc "How many events are in the file: waiting for at least one server."
+  @doc "How many events are waiting for at least one server."
   def waiting(server \\ __MODULE__), do: GenServer.call(server, :waiting)
+
+  @doc "Total events currently stored in the queue file, including retained ACKed rows."
+  def stored(server \\ __MODULE__), do: GenServer.call(server, :stored)
 
   @doc "The highest number given out so far (0 before the first)."
   def last_seq(server \\ __MODULE__), do: GenServer.call(server, :last_seq)
@@ -123,17 +135,22 @@ defmodule Arkab.Bridge.Store do
 
   # --- servers -----------------------------------------------------------------
 
-  @doc "The servers, oldest first: `%{id, url, key, name, owner?, acked}`."
+  @doc "The servers, oldest first: `%{id, url, backup_url, key, name, owner?, acked}`."
   def servers(server \\ __MODULE__), do: GenServer.call(server, :servers)
 
   def server(server \\ __MODULE__, id), do: Enum.find(servers(server), &(&1.id == id))
 
   @doc """
-  Joins a server: `%{url, key, name, owner?}`. One already joined at that
-  address gets the new key and keeps its place. A new one starts at the
-  newest event: what happened before it joined is not its business.
+  Joins a server: `%{url, key, name, owner?}` (and optional `backup_url`). One
+  already joined at that address gets the new key and keeps its place. A new
+  one starts at the newest event: what happened before it joined is not its
+  business.
   """
   def add_server(server \\ __MODULE__, attrs), do: GenServer.call(server, {:add_server, attrs})
+
+  @doc "Updates a server's active URL (e.g. after a redirect) without resetting `acked`."
+  def update_server_url(server \\ __MODULE__, id, new_url),
+    do: GenServer.call(server, {:update_server_url, id, new_url})
 
   def remove_server(server \\ __MODULE__, id), do: GenServer.call(server, {:remove_server, id})
 
@@ -160,6 +177,8 @@ defmodule Arkab.Bridge.Store do
       joined?: count_servers(db) > 0,
       soft_cap: Keyword.get(opts, :soft_cap, @soft_cap),
       hard_cap: Keyword.get(opts, :hard_cap, @hard_cap),
+      retain_count: Keyword.get(opts, :retain_count, @default_retain_count),
+      retain_ms: Keyword.get(opts, :retain_ms, @default_retain_ms),
       rows: scalar(db, "SELECT COUNT(*) FROM events", []),
       dropped: 0,
       error: nil
@@ -222,7 +241,17 @@ defmodule Arkab.Bridge.Store do
     {:reply, :ok, state}
   end
 
-  def handle_call(:waiting, _from, state),
+  def handle_call(:waiting, _from, state) do
+    count =
+      case scalar(state.db, "SELECT MIN(acked) FROM servers", []) do
+        nil -> 0
+        low -> scalar(state.db, "SELECT COUNT(*) FROM events WHERE seq > ?1", [low])
+      end
+
+    {:reply, count, state}
+  end
+
+  def handle_call(:stored, _from, state),
     do: {:reply, scalar(state.db, "SELECT COUNT(*) FROM events", []), state}
 
   def handle_call(:last_seq, _from, state), do: {:reply, last(state.db), state}
@@ -232,13 +261,21 @@ defmodule Arkab.Bridge.Store do
 
   def handle_call(:servers, _from, state) do
     servers =
-      for [id, url, key, name, owner, acked] <-
+      for [id, url, backup_url, key, name, owner, acked] <-
             query(
               state.db,
-              "SELECT id, url, key, name, owner, acked FROM servers ORDER BY id",
+              "SELECT id, url, backup_url, key, name, owner, acked FROM servers ORDER BY id",
               []
             ) do
-        %{id: id, url: url, key: key, name: name, owner?: owner == 1, acked: acked}
+        %{
+          id: id,
+          url: url,
+          backup_url: backup_url,
+          key: key,
+          name: name,
+          owner?: owner == 1,
+          acked: acked
+        }
       end
 
     {:reply, servers, state}
@@ -246,24 +283,32 @@ defmodule Arkab.Bridge.Store do
 
   def handle_call({:add_server, attrs}, _from, state) do
     owner = if attrs[:owner?], do: 1, else: 0
+    backup_url = attrs[:backup_url]
 
     id =
       case query(state.db, "SELECT id FROM servers WHERE url = ?1", [attrs.url]) do
         [[id] | _] ->
-          query(state.db, "UPDATE servers SET key = ?2, name = ?3, owner = ?4 WHERE id = ?1", [
-            id,
-            attrs.key,
-            attrs[:name],
-            owner
-          ])
+          query(
+            state.db,
+            "UPDATE servers SET key = ?2, name = ?3, owner = ?4, backup_url = ?5 WHERE id = ?1",
+            [id, attrs.key, attrs[:name], owner, backup_url]
+          )
 
           id
 
         [] ->
           query(
             state.db,
-            "INSERT INTO servers (url, key, name, owner, acked, joined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            [attrs.url, attrs.key, attrs[:name], owner, last(state.db), System.os_time(:second)]
+            "INSERT INTO servers (url, backup_url, key, name, owner, acked, joined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [
+              attrs.url,
+              backup_url,
+              attrs.key,
+              attrs[:name],
+              owner,
+              last(state.db),
+              System.os_time(:second)
+            ]
           )
 
           {:ok, id} = Sqlite3.last_insert_rowid(state.db)
@@ -272,6 +317,11 @@ defmodule Arkab.Bridge.Store do
 
     state = pruned(state)
     {:reply, {:ok, id}, %{state | joined?: true}}
+  end
+
+  def handle_call({:update_server_url, id, new_url}, _from, state) do
+    query(state.db, "UPDATE servers SET url = ?2 WHERE id = ?1", [id, new_url])
+    {:reply, :ok, state}
   end
 
   def handle_call({:remove_server, id}, _from, state) do
@@ -333,16 +383,20 @@ defmodule Arkab.Bridge.Store do
   # One transaction. Anything the disk refuses raises, and the transaction is
   # rolled back on the way, so a half-written batch is never in the file.
   defp insert!(db, batch) do
+    now_ms = System.os_time(:millisecond)
     ok!(Sqlite3.execute(db, "BEGIN IMMEDIATE"))
 
     try do
       {:ok, stmt} =
-        Sqlite3.prepare(db, "INSERT INTO events (board, t, e, at) VALUES (?1, ?2, ?3, ?4)")
+        Sqlite3.prepare(
+          db,
+          "INSERT INTO events (board, t, e, at, stored_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+        )
 
       try do
         for {id, t, at, fields} <- batch do
           at = if at, do: Jason.encode!(Tuple.to_list(at))
-          ok!(Sqlite3.bind(stmt, [id, t, Jason.encode!(fields), at]))
+          ok!(Sqlite3.bind(stmt, [id, t, Jason.encode!(fields), at, now_ms]))
           :done = Sqlite3.step(db, stmt)
           ok!(Sqlite3.reset(stmt))
         end
@@ -421,16 +475,37 @@ defmodule Arkab.Bridge.Store do
 
   # After rows may have left the queue because every server has them.
   defp pruned(state) do
-    gone = prune(state.db)
+    gone = prune(state.db, state.retain_count, state.retain_ms)
     rearm(%{state | rows: max(state.rows - gone, 0)})
   end
 
-  # Gone: what every server has. Nobody joined: nobody waits for anything.
+  # Gone: what every server has, past the retention floor (`retain_count` rows
+  # and `retain_ms` milliseconds). Nobody joined: nobody waits for anything.
   # How many rows that was.
-  defp prune(db) do
+  defp prune(db, retain_count, retain_ms) do
     case scalar(db, "SELECT MIN(acked) FROM servers", []) do
-      nil -> query(db, "DELETE FROM events", [])
-      low -> query(db, "DELETE FROM events WHERE seq <= ?1", [low])
+      nil ->
+        query(db, "DELETE FROM events", [])
+
+      low when retain_count <= 0 and retain_ms <= 0 ->
+        query(db, "DELETE FROM events WHERE seq <= ?1", [low])
+
+      low ->
+        cutoff = System.os_time(:millisecond) - max(retain_ms, 0)
+        keep = max(retain_count, 0)
+
+        query(
+          db,
+          """
+          DELETE FROM events
+          WHERE seq <= ?1
+            AND stored_at < ?2
+            AND seq NOT IN (
+              SELECT seq FROM events WHERE seq <= ?1 ORDER BY seq DESC LIMIT ?3
+            )
+          """,
+          [low, cutoff, keep]
+        )
     end
 
     {:ok, changes} = Sqlite3.changes(db)
@@ -466,9 +541,10 @@ defmodule Arkab.Bridge.Store do
 
     try do
       ok!(Sqlite3.execute(db, "PRAGMA journal_mode = WAL"))
-      ok!(Sqlite3.execute(db, "PRAGMA synchronous = FULL"))
+      ok!(Sqlite3.execute(db, "PRAGMA synchronous = NORMAL"))
       Sqlite3.set_busy_timeout(db, 5_000)
       for sql <- @schema, do: ok!(Sqlite3.execute(db, sql))
+      migrate_schema(db)
 
       case query(db, "PRAGMA quick_check", []) do
         [["ok"]] -> {:ok, db}
@@ -478,6 +554,21 @@ defmodule Arkab.Bridge.Store do
       error ->
         Sqlite3.close(db)
         {:error, Exception.message(error)}
+    end
+  end
+
+  defp migrate_schema(db) do
+    ensure_column(db, "servers", "backup_url", "TEXT")
+    ensure_column(db, "events", "stored_at", "INTEGER NOT NULL DEFAULT 0")
+  end
+
+  defp ensure_column(db, table, column, definition) do
+    columns =
+      query(db, "PRAGMA table_info(#{table})", [])
+      |> Enum.map(&Enum.at(&1, 1))
+
+    unless column in columns do
+      ok!(Sqlite3.execute(db, "ALTER TABLE #{table} ADD COLUMN #{column} #{definition}"))
     end
   end
 

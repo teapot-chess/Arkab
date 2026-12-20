@@ -63,7 +63,15 @@ defmodule Arkab.StoreTest do
   end
 
   test "an event goes when every server has it, and not before", %{path: path} do
-    {store, _pid} = start(path)
+    name = :"store_#{System.unique_integer([:positive])}"
+
+    _pid =
+      start_supervised!(
+        {Store, path: path, name: name, retain_count: 0, retain_ms: 0},
+        id: name
+      )
+
+    store = name
     a = join(store, "ws://a")
     b = join(store, "ws://b")
 
@@ -242,6 +250,98 @@ defmodule Arkab.StoreTest do
       dir = Path.dirname(path)
       assert [aside] = dir |> File.ls!() |> Enum.filter(&String.contains?(&1, ".corrupt-"))
       assert File.read!(Path.join(dir, aside)) =~ "this is not sqlite"
+    end
+  end
+
+  describe "retention floor, WAL synchronous mode, and server failover URL" do
+    test "uses PRAGMA synchronous = NORMAL" do
+      dir = Path.join(System.tmp_dir!(), "arkab-sync-#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf!(dir) end)
+      path = Path.join(dir, "arkab.db")
+      {store, _pid} = start(path)
+      # Wait for init.
+      assert Store.last_seq(store) == 0
+
+      {:ok, db} = Exqlite.Sqlite3.open(path)
+      {:ok, stmt} = Exqlite.Sqlite3.prepare(db, "PRAGMA journal_mode")
+      {:ok, [["wal"]]} = Exqlite.Sqlite3.fetch_all(db, stmt)
+      Exqlite.Sqlite3.release(db, stmt)
+      Exqlite.Sqlite3.close(db)
+
+      # Verify the store itself runs with synchronous = NORMAL (1).
+      %{db: store_db} = :sys.get_state(store)
+      {:ok, stmt2} = Exqlite.Sqlite3.prepare(store_db, "PRAGMA synchronous")
+      {:ok, [[1]]} = Exqlite.Sqlite3.fetch_all(store_db, stmt2)
+      Exqlite.Sqlite3.release(store_db, stmt2)
+    end
+
+    test "keeps recent ACKed events inside the retention floor while waiting reports 0", %{
+      path: path
+    } do
+      name = :"store_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Store, path: path, name: name, retain_count: 5, retain_ms: 1},
+        id: name
+      )
+
+      a = join(name, "ws://primary")
+      for t <- 1..12, do: Store.append(name, "COM3", t, nil, {:poll, :missed})
+      Store.sync(name)
+      assert Store.waiting(name) == 12
+
+      # Wait past retain_ms (1 ms) so only retain_count (5) keeps the latest 5 ACKed rows.
+      Process.sleep(10)
+      Store.ack(name, a, 12)
+
+      assert Store.waiting(name) == 0
+      assert Store.stored(name) == 5
+      assert Store.pending(name, 7, 10) |> Enum.map(& &1["s"]) == [8, 9, 10, 11, 12]
+    end
+
+    test "retains ACKed events inside retain_ms even beyond retain_count", %{path: path} do
+      name = :"store_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Store, path: path, name: name, retain_count: 2, retain_ms: 60_000},
+        id: name
+      )
+
+      a = join(name, "ws://primary")
+      for t <- 1..6, do: Store.append(name, "COM3", t, nil, {:poll, :missed})
+      Store.sync(name)
+      Store.ack(name, a, 6)
+
+      assert Store.waiting(name) == 0
+      assert Store.stored(name) == 6
+    end
+
+    test "stores backup_url and update_server_url preserves acked", %{path: path} do
+      {store, _pid} = start(path)
+
+      {:ok, id} =
+        Store.add_server(store, %{
+          url: "ws://192.168.1.10/bridge/link",
+          backup_url: "ws://192.168.1.11/bridge/link",
+          key: "k",
+          name: "Hall",
+          owner?: true
+        })
+
+      for t <- 1..4, do: Store.append(store, "COM3", t, nil, :connected)
+      Store.sync(store)
+      Store.ack(store, id, 4)
+
+      :ok = Store.update_server_url(store, id, "ws://192.168.1.12/bridge/link")
+
+      assert [
+               %{
+                 id: ^id,
+                 url: "ws://192.168.1.12/bridge/link",
+                 backup_url: "ws://192.168.1.11/bridge/link",
+                 acked: 4
+               }
+             ] = Store.servers(store)
     end
   end
 end

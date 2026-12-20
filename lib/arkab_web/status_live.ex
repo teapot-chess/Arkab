@@ -22,9 +22,14 @@ defmodule ArkabWeb.StatusLive do
   alias Phoenix.LiveView.JS
 
   # Everything that changes something. The rest of the events are none.
-  @changing ~w(join update later update_check check_now autostart remove add_folder forget_folder)
+  @changing ~w(join update later update_check check_now autostart remove add_folder forget_folder add_port forget_port rescan_port rescan_all)
   # The PIN's own: this machine only, a grant is not enough.
-  @local_only ~w(pin_set pin_new pin_notice_ok help upgrade_open upgrade_cancel upgrade switch_open switch_cancel switch)
+  @local_only ~w(pin_set pin_new pin_notice_ok help box_refresh upgrade_open upgrade_cancel upgrade switch_open switch_cancel switch)
+
+  # Slow background refresh for the box setup server (10 minutes) so
+  # `alnasl-setup.service` can idle-retire on 1 GB Pi 3s instead of being kept
+  # awake every 5 seconds.
+  @box_poll_interval 600
 
   @impl true
   def mount(_params, session, socket) do
@@ -148,6 +153,29 @@ defmodule ArkabWeb.StatusLive do
 
     {:noreply, load(socket)}
   end
+
+  defp change("add_port", %{"port" => port}, socket) when is_binary(port) and port != "" do
+    Arkab.Bridge.Ports.command(%{"cmd" => "add_port", "port" => port}, true)
+    {:noreply, load(socket)}
+  end
+
+  defp change("forget_port", %{"port" => port}, socket) when is_binary(port) and port != "" do
+    Arkab.Bridge.Ports.command(%{"cmd" => "forget_port", "port" => port}, true)
+    {:noreply, load(socket)}
+  end
+
+  defp change("rescan_port", %{"port" => port}, socket) when is_binary(port) and port != "" do
+    Arkab.Bridge.Ports.command(%{"cmd" => "rescan", "port" => port}, true)
+    {:noreply, load(socket)}
+  end
+
+  defp change("rescan_all", _params, socket) do
+    Arkab.Bridge.Ports.command(%{"cmd" => "rescan"}, true)
+    {:noreply, load(socket)}
+  end
+
+  defp change("box_refresh", _params, socket),
+    do: {:noreply, poll_box(socket, true)}
 
   defp change("remove", %{"id" => id}, socket) do
     with {id, ""} <- Integer.parse(id), do: Arkab.Bridge.remove(id)
@@ -364,9 +392,12 @@ defmodule ArkabWeb.StatusLive do
     )
   end
 
-  # Asks the box's setup server how the image and the mode stand: every 5 seconds, every second while
-  # an upgrade runs (the progress bar). Not at all where there is no such server, nor for a visitor who
-  # may not use the answer. Asked off the page's process: the server may be slow.
+  # Asks the box's setup server how the image and the mode stand: on mount, on
+  # manual refresh, every second while an upgrade runs (the progress bar), or
+  # every `@box_poll_interval` seconds when open so `alnasl-setup.service` can
+  # idle-retire on 1 GB Pi 3s. Not at all where there is no such server, nor
+  # for a visitor who may not use the answer. Asked off the page's process:
+  # the server may be slow.
   defp poll_box(socket, force? \\ false) do
     tick = socket.assigns.box_tick + 1
     socket = assign(socket, box_tick: tick)
@@ -378,7 +409,7 @@ defmodule ArkabWeb.StatusLive do
       socket.assigns.box_polling? ->
         socket
 
-      force? or upgrading?(socket) or rem(tick, 5) == 1 ->
+      force? or upgrading?(socket) or rem(tick, @box_poll_interval) == 0 ->
         socket |> assign(box_polling?: true) |> start_async(:box, &Box.snapshot/0)
 
       true ->
@@ -564,12 +595,21 @@ defmodule ArkabWeb.StatusLive do
       <section id="ports">
         <h2>{Words.t(@locale, :ports_title)}</h2>
 
+        <p :if={@may_change? and Enum.any?(@status.ports, & &1.read?)}>
+          <button id="rescan-all" type="button" class="secondary" phx-click="rescan_all">
+            {Words.t(@locale, :port_rescan_all)}
+          </button>
+        </p>
+
         <p :if={@status.ports == []} class="note">{Words.t(@locale, :no_ports)}</p>
 
         <ul id="port-list">
           <li :for={port <- @status.ports} id={"port-#{port.port}"}>
             <span class="mono">{port.port}</span> <span class="note">{port.description}</span>
             <span :if={!port.read?} class="note">{Words.t(@locale, :not_read)}</span>
+            <span :if={port[:timing] && port[:timing].cycle_ms} class="note mono">
+              {Words.t(@locale, :cycle_ms, ms: port[:timing].cycle_ms)}
+            </span>
             <button
               :if={@may_change? and port.port in @folders}
               id={"stop-folder-#{port.port}"}
@@ -580,6 +620,38 @@ defmodule ArkabWeb.StatusLive do
             >
               {Words.t(@locale, :folder_stop)}
             </button>
+            <span :if={@may_change? and port.port not in @folders} class="port-actions">
+              <button
+                :if={!port.read?}
+                id={"add-port-#{port.port}"}
+                type="button"
+                class="secondary"
+                phx-click="add_port"
+                phx-value-port={port.port}
+              >
+                {Words.t(@locale, :port_add)}
+              </button>
+              <button
+                :if={port.read?}
+                id={"rescan-port-#{port.port}"}
+                type="button"
+                class="secondary"
+                phx-click="rescan_port"
+                phx-value-port={port.port}
+              >
+                {Words.t(@locale, :port_rescan)}
+              </button>
+              <button
+                :if={port.read?}
+                id={"remove-port-#{port.port}"}
+                type="button"
+                phx-click="forget_port"
+                phx-value-port={port.port}
+                data-confirm={Words.t(@locale, :port_remove_confirm)}
+              >
+                {Words.t(@locale, :port_remove)}
+              </button>
+            </span>
             <ul>
               <li
                 :for={board <- Enum.filter(@status.boards, &(&1.port == port.port))}
@@ -590,6 +662,30 @@ defmodule ArkabWeb.StatusLive do
                   else: Words.t(@locale, :board)}
                 <span :if={board.info[:serial]} class="mono">
                   {Words.t(@locale, :serial)} {board.info[:serial]}
+                </span>
+                <span
+                  :if={Map.get(board, :answered, 0) > 0 or Map.get(board, :missed, 0) > 0}
+                  id={"board-polls-#{board.id}"}
+                  class="note mono"
+                >
+                  {Words.t(@locale, :polls_stats,
+                    answered: Map.get(board, :answered, 0),
+                    missed: Map.get(board, :missed, 0)
+                  )}
+                </span>
+                <span
+                  :if={Map.get(board, :clock_battery_low?)}
+                  id={"board-battery-#{board.id}"}
+                  class="badge warn"
+                >
+                  {Words.t(@locale, :clock_battery_low)}
+                </span>
+                <span
+                  :if={Map.get(board, :last_error)}
+                  id={"board-error-#{board.id}"}
+                  class="error"
+                >
+                  {board.last_error}
                 </span>
                 <span :if={board[:no_game?]} id={"board-no-game-#{board.id}"} class="note">
                   {Words.t(@locale, :no_game)}
@@ -701,6 +797,15 @@ defmodule ArkabWeb.StatusLive do
               train: @box.system.train,
               version: @box.system.version
             )}
+            <button
+              id="box-refresh"
+              type="button"
+              class="secondary"
+              phx-click="box_refresh"
+              disabled={@box_polling?}
+            >
+              {Words.t(@locale, :box_refresh)}
+            </button>
           </p>
 
           <section :if={@box.system.offer && !@box.system.busy?} id="upgrade-card">

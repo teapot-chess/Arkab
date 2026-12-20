@@ -105,7 +105,10 @@ defmodule Arkab.Bridge.Board do
       played: nil,
       poll: nil,
       # Answers heard since the last one that was sent.
-      owed: 0
+      owed: 0,
+      answered: 0,
+      missed: 0,
+      last_error: nil
     }
 
     {:ok, start_driver(state)}
@@ -181,7 +184,11 @@ defmodule Arkab.Bridge.Board do
        info: state.info,
        position?: state.position != nil,
        # A LiveChess board whose file has no game yet.
-       no_game?: match?(%{no_game: true}, state.game)
+       no_game?: match?(%{no_game: true}, state.game),
+       answered: state.answered,
+       missed: state.missed,
+       clock_battery_low?: state.info[:clock_battery_low] == true,
+       last_error: state.last_error
      }, state}
   end
 
@@ -207,6 +214,7 @@ defmodule Arkab.Bridge.Board do
   defp take(state, {:poll, :ok}, t, at) do
     now = System.monotonic_time(:millisecond)
     owed = state.owed + 1
+    state = %{state | answered: state.answered + 1, last_error: nil}
 
     case state.poll do
       {:ok, last} when now - last < @poll_every_ms ->
@@ -223,7 +231,7 @@ defmodule Arkab.Bridge.Board do
   defp take(state, {:poll, :missed} = event, t, at) do
     if state.owed > 0, do: queue(state, t, at, answered(state.owed))
     queue(state, t, at, event)
-    %{state | poll: :missed, owed: 0}
+    %{state | poll: :missed, owed: 0, missed: state.missed + 1}
   end
 
   defp take(state, event, t, at) do
@@ -245,8 +253,12 @@ defmodule Arkab.Bridge.Board do
 
   defp remember(state, {:game, facts}), do: %{state | game: facts}
   defp remember(state, {:clock, reading}), do: %{state | clock: reading}
-  defp remember(state, :connected), do: notify(%{state | connected?: true})
+  defp remember(state, :connected), do: notify(%{state | connected?: true, last_error: nil})
   defp remember(state, :disconnected), do: notify(%{state | connected?: false})
+
+  defp remember(state, {:line_lost, %{why: why, detail: detail}}) do
+    %{state | last_error: "#{Arkab.Transport.words(why)} (#{detail})"}
+  end
 
   # A clock switched off: its last reading is not to be believed, nor resent.
   defp remember(state, {:info, %{clock: false} = info}),
@@ -262,9 +274,15 @@ defmodule Arkab.Bridge.Board do
         :ok
     end
 
+    last_error =
+      case Map.fetch(info, :error) do
+        {:ok, err} when is_binary(err) -> err
+        _ -> state.last_error
+      end
+
     info = Map.drop(info, [:loop, :error])
     changed? = Map.take(state.info, Map.keys(info)) != info
-    state = %{state | info: Map.merge(state.info, info)}
+    state = %{state | info: Map.merge(state.info, info), last_error: last_error}
     if changed?, do: notify(state), else: state
   end
 

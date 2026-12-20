@@ -145,4 +145,99 @@ defmodule Arkab.DgtBusTest do
     refute Arkab.Dgt.Bus.dropped_mid_answer?(:board, <<0x83, 0x00>>)
     refute Arkab.Dgt.Bus.dropped_mid_answer?(:board, <<>>)
   end
+
+  defmodule Wedged do
+    @moduledoc "A loop that stops answering until reopened with `reset_lines: true`."
+    alias Arkab.Dgt.Emulator
+
+    def handle({boards, true}, _bytes), do: {<<>>, {boards, true}}
+
+    def handle({boards, false}, bytes) do
+      {said, boards} = Emulator.handle(boards, bytes)
+      {said, {boards, false}}
+    end
+  end
+
+  defmodule ResetTrackingTransport do
+    @moduledoc false
+    alias Arkab.Transport.Fake
+
+    def open(port, opts) do
+      if pid = :persistent_term.get({__MODULE__, port}, nil) do
+        send(pid, {:transport_open, port, opts})
+      end
+
+      if Keyword.get(opts, :reset_lines, false) do
+        Fake.update(port, fn {boards, _wedged?} -> {<<>>, {boards, false}} end)
+      end
+
+      Fake.open(port, opts)
+    end
+
+    def write(handle, data) do
+      Fake.write(handle, data)
+    end
+
+    def close(handle), do: Fake.close(handle)
+    def message(msg), do: Fake.message(msg)
+  end
+
+  test "a silent RX wedge reopens the transport with line reset and re-sends busmode" do
+    port = "FAKE-BUS-SILENT"
+    :persistent_term.put({ResetTrackingTransport, port}, self())
+    on_exit(fn -> :persistent_term.erase({ResetTrackingTransport, port}) end)
+
+    start_supervised!({Fake, port: port, device: {Wedged, {boards(), false}}}, id: port)
+    start_supervised!(Arkab.Drivers)
+
+    log =
+      capture_log(fn ->
+        {:ok, bus} =
+          DgtBus.ensure(port,
+            transport: ResetTrackingTransport,
+            discover_ms: 60_000,
+            reply_ms: 80,
+            silence_reopen_ms: 250,
+            silence_retry_ms: 60,
+            silence_max_retry_ms: 200
+          )
+
+        for address <- [6310, 12_799],
+            do: DgtBus.attach(bus, address, self(), "#{port}##{address}")
+
+        board_id = "#{port}#6310"
+
+        assert_receive {:transport_open, ^port, opts1}, 2_000
+        refute Keyword.get(opts1, :reset_lines, false)
+        assert_receive {:driver, ^board_id, :connected}, 3_000
+
+        # Wedge the RX line so zero bus responses come back.
+        Fake.update(port, fn {boards, _} -> {<<>>, {boards, true}} end)
+
+        assert_receive {:driver, ^board_id, {:line_lost, %{why: :not_answering, detail: detail}}},
+                       3_000
+
+        assert detail =~ "silence"
+
+        # Reopened with reset_lines: true, un-wedging the transport and re-entering busmode.
+        assert_receive {:transport_open, ^port, opts2}, 3_000
+        assert Keyword.get(opts2, :reset_lines) == true
+        assert_receive {:driver, ^board_id, :connected}, 3_000
+      end)
+
+    assert log =~ "reopening UART and re-entering bus mode"
+  end
+
+  test "silence_retry_after uses exponential backoff with jitter within bounds" do
+    for _ <- 1..20 do
+      d1 = DgtBus.silence_retry_after(2_000, 30_000, 1)
+      assert d1 in 1_500..2_500
+
+      d2 = DgtBus.silence_retry_after(2_000, 30_000, 2)
+      assert d2 in 3_000..5_000
+
+      d10 = DgtBus.silence_retry_after(2_000, 30_000, 10)
+      assert d10 in 22_500..30_000
+    end
+  end
 end

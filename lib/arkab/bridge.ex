@@ -165,7 +165,7 @@ defmodule Arkab.Bridge do
       for server <- Store.servers() do
         link = Link.whereis(server.id)
         info = if link, do: Link.info(link), else: %{up?: false, error: nil}
-        Map.merge(Map.take(server, [:id, :url, :name, :owner?]), info)
+        Map.merge(Map.take(server, [:id, :url, :backup_url, :name, :owner?]), info)
       end
 
     Map.merge(ports, %{

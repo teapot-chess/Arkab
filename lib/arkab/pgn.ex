@@ -99,15 +99,9 @@ defmodule Arkab.Pgn do
     do: {depth, acc, word, :result}
 
   defp token("{" <> comment, {depth, [{san, nil} | rest], result, last}) do
-    case Regex.run(~r/\[%clk\s+(\d+):(\d+):(\d+)/, comment) do
-      [_, h, m, s] ->
-        ms =
-          ((String.to_integer(h) * 60 + String.to_integer(m)) * 60 + String.to_integer(s)) * 1000
-
-        {depth, [{san, ms} | rest], result, last}
-
-      _no_clock ->
-        {depth, [{san, nil} | rest], result, last}
+    case parse_clk(comment) do
+      {:ok, ms} -> {depth, [{san, ms} | rest], result, last}
+      :error -> {depth, [{san, nil} | rest], result, last}
     end
   end
 
@@ -118,6 +112,27 @@ defmodule Arkab.Pgn do
     case word |> String.replace(~r/^\d+\.+/, "") |> String.replace(~r/[!?]+$/, "") do
       "" -> {depth, acc, result, :other}
       move -> {depth, [{move, nil} | acc], result, :other}
+    end
+  end
+
+  # Accepts h:mm:ss, m:ss, and optional fractional seconds (e.g. 0:00:09.8 or 5:30.25).
+  defp parse_clk(comment) do
+    case Regex.run(~r/\[%clk\s+(?:(\d{1,4}):)?(\d{1,4}):(\d{1,2})(?:\.(\d{1,9}))?\s*\]/, comment) do
+      [_, h, m, s | tail] ->
+        hours = if h == "", do: 0, else: String.to_integer(h)
+        minutes = String.to_integer(m)
+        seconds = String.to_integer(s)
+        frac = List.first(tail) || ""
+
+        millis =
+          if frac == "",
+            do: 0,
+            else: frac |> Kernel.<>("000") |> String.slice(0, 3) |> String.to_integer()
+
+        {:ok, ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis}
+
+      _no_clock ->
+        :error
     end
   end
 end

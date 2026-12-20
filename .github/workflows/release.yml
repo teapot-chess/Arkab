@@ -31,9 +31,10 @@ name: Build and release
 # network on purpose.)
 
 on:
-  push:
-    branches: ["main"]
-    tags: ["v*"]
+  # Kept disabled between releases; release.sh enables and dispatches this workflow.
+  # push:
+  #   branches: ["main"]
+  #   tags: ["v*"]
   workflow_dispatch:
     inputs:
       mac_only:

@@ -17,6 +17,7 @@ tagged so that a version can be skimmed:
 
 - [Change] **What every server has is kept for ten minutes, not two.** A spare server starts from a copy that is a little behind; the bridge sends it what it lacks. Ten minutes leaves room for a slow failover. There is a limit: about 50,000 events, 5 MB; clock readings go before moves.
 - [Fix] **A long resend after a failover no longer loses its tail.** The bridge kept counting the events as acknowledged while it was sending them again, so the first answer of the spare deleted what was past its time, sent or not. They now wait until the spare has them. Events that every server had already are no longer counted as thrown away when the queue is full.
+- [Security] **`plug` 1.21.0** (EEF-CVE-2026-155471, low: another user of the same computer could read a file while it was being uploaded). Arkab takes no uploads.
 
 ## [0.7.11] - 2026-12-20
 

@@ -96,7 +96,8 @@ it. A server that does not know `game` drops it, as with `hist`.
 ### Delivery
 
 - The bridge writes every event to its SQLite queue before it sends it anywhere. A power cut loses what the board had not said yet, and nothing it had.
-- Each server has its own cursor. A server that is down holds up nobody else. The queue keeps an event until every server has acknowledged it, and not one minute longer.
+- Each server has its own cursor. A server that is down holds up nobody else. The queue keeps an event until every server has acknowledged it, and then until it is ten minutes old: at least the latest 200, at most about 50,000 (above that the oldest go, clock readings before moves).
+- `seen` in `welcome` may be lower than what the server acknowledged: it was restored from an older copy, or a spare took its place. The bridge sends everything it still has after `seen` again. A spare whose copy is less than ten minutes old therefore misses nothing.
 - At most 1000 unacknowledged events are in flight to a server, sent in batches of 200.
 - The server acknowledges by number after it has stored and processed the events, in that order. It ignores numbers it has already seen, so an event sent twice (the line went down after the server stored it but before the ack arrived) is processed once.
 - A server added later starts at the end of the queue. It gets the boards' current state from `resend`, not from old history.

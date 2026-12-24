@@ -22,9 +22,21 @@ defmodule Arkab.Bridge.Store do
   few fsyncs a second, not hundreds.
 
   The file is WAL with `synchronous = NORMAL`: WAL crash-safe while cutting
-  SD-card write wear on Raspberry Pi deployments. ACKed events are kept past a
-  retention floor (the latest 200 ACKed rows and 120 seconds) before pruning,
-  so a primary failover inside a replication window still resends recent moves.
+  SD-card write wear on Raspberry Pi deployments.
+
+  ## After every server has it
+
+  A server's spare starts from a copy of its database, and a copy is a little
+  behind: what the server acknowledged in its last seconds may not be in it.
+  So an event is kept for ten minutes after it was stored (and the latest 200
+  however old), acknowledged or not. A server that comes back saying it has
+  seen less than it acknowledged (`behind/3`) gets the rest again from here;
+  one that had it all knows the numbers and ignores them.
+
+  There is a limit to that as well: about `@retain_max` acknowledged rows,
+  5 MB, or ten minutes of some eighty boards. Above it the oldest go, clock
+  readings before moves. Nobody was waiting for them, so they are not counted
+  as thrown away.
 
   ## When the queue cannot be kept
 
@@ -58,10 +70,15 @@ defmodule Arkab.Bridge.Store do
   @soft_cap 200_000
   @hard_cap 1_000_000
 
-  # Retention floor for ACKed events so a primary crash inside Litestream's
-  # replication window still resends recent moves to a spare server.
-  @default_retain_count 200
-  @default_retain_ms 120_000
+  # How long an event every server has is kept, for a spare server whose copy
+  # is behind: ten minutes, the latest 200 at least, and no more than about
+  # this many.
+  @retain_count 200
+  @retain_ms 600_000
+  @retain_max 50_000
+
+  # Past any event's number.
+  @no_limit 9_223_372_036_854_775_807
 
   # Which rows are clock readings (`Arkab.Protocol.event_fields/1`'s "clk").
   @clock_only ~s(e LIKE '%"k":"clk"%')
@@ -117,6 +134,13 @@ defmodule Arkab.Bridge.Store do
 
   @doc "Server `id` has everything up to `seq`. Rows every server has are deleted."
   def ack(server \\ __MODULE__, id, seq), do: GenServer.call(server, {:ack, id, seq})
+
+  @doc """
+  Server `id` has seen no more than `seq`, whatever it acknowledged before: it
+  was restored from an older copy, or its spare took over. What it lacks is
+  waiting again, and stays until it is acknowledged again.
+  """
+  def behind(server \\ __MODULE__, id, seq), do: GenServer.call(server, {:behind, id, seq})
 
   @doc "How many events are waiting for at least one server."
   def waiting(server \\ __MODULE__), do: GenServer.call(server, :waiting)
@@ -177,9 +201,11 @@ defmodule Arkab.Bridge.Store do
       joined?: count_servers(db) > 0,
       soft_cap: Keyword.get(opts, :soft_cap, @soft_cap),
       hard_cap: Keyword.get(opts, :hard_cap, @hard_cap),
-      retain_count: Keyword.get(opts, :retain_count, @default_retain_count),
-      retain_ms: Keyword.get(opts, :retain_ms, @default_retain_ms),
+      retain_count: Keyword.get(opts, :retain_count, @retain_count),
+      retain_ms: Keyword.get(opts, :retain_ms, @retain_ms),
+      retain_max: Keyword.get(opts, :retain_max, @retain_max),
       rows: scalar(db, "SELECT COUNT(*) FROM events", []),
+      thin_at: 0,
       dropped: 0,
       error: nil
     }
@@ -238,6 +264,11 @@ defmodule Arkab.Bridge.Store do
         error -> failed(state, 0, error)
       end
 
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:behind, id, seq}, _from, state) do
+    query(state.db, "UPDATE servers SET acked = MIN(acked, ?2) WHERE id = ?1", [id, seq])
     {:reply, :ok, state}
   end
 
@@ -430,13 +461,19 @@ defmodule Arkab.Bridge.Store do
   # --- the ceiling -------------------------------------------------------------
 
   # Over the soft cap by a little (so not once per batch): the oldest clock
-  # readings go. Over the hard cap still: the oldest rows of any kind.
+  # readings go. Over the hard cap still: the oldest rows of any kind. Of
+  # both, first those every server has, which is no loss.
   defp trim(%{rows: rows, trim_at: at} = state) when rows <= at, do: state
 
   defp trim(state) do
     total = scalar(state.db, "SELECT COUNT(*) FROM events", [])
-    clocks = drop_oldest(state.db, total - state.soft_cap, @clock_only)
-    others = drop_oldest(state.db, total - clocks - state.hard_cap, "1")
+    low = scalar(state.db, "SELECT MIN(acked) FROM servers", []) || @no_limit
+
+    had = drop_oldest(state.db, total - state.soft_cap, @clock_only, low)
+    clocks = drop_oldest(state.db, total - had - state.soft_cap, @clock_only)
+    left = total - had - clocks
+    had_others = drop_oldest(state.db, left - state.hard_cap, "1", low)
+    others = drop_oldest(state.db, left - had_others - state.hard_cap, "1")
     lost = clocks + others
 
     if lost > 0 do
@@ -447,19 +484,22 @@ defmodule Arkab.Bridge.Store do
       )
     end
 
-    rearm(%{state | rows: total - lost, dropped: state.dropped + lost})
+    rearm(%{state | rows: left - had_others - others, dropped: state.dropped + lost})
   rescue
     error -> failed(rearm(state), 0, error)
   end
 
-  # Deletes up to `n` of the oldest rows that match `where`; how many went.
-  defp drop_oldest(_db, n, _where) when n <= 0, do: 0
+  # Deletes up to `n` of the oldest rows, none after `low`, that match
+  # `where`; how many went.
+  defp drop_oldest(db, n, where, low \\ @no_limit)
+  defp drop_oldest(_db, n, _where, _low) when n <= 0, do: 0
 
-  defp drop_oldest(db, n, where) do
+  defp drop_oldest(db, n, where, low) do
     query(
       db,
-      "DELETE FROM events WHERE seq IN (SELECT seq FROM events WHERE #{where} ORDER BY seq LIMIT ?1)",
-      [n]
+      "DELETE FROM events WHERE seq IN " <>
+        "(SELECT seq FROM events WHERE seq <= ?2 AND #{where} ORDER BY seq LIMIT ?1)",
+      [n, low]
     )
 
     {:ok, changes} = Sqlite3.changes(db)
@@ -475,41 +515,61 @@ defmodule Arkab.Bridge.Store do
 
   # After rows may have left the queue because every server has them.
   defp pruned(state) do
-    gone = prune(state.db, state.retain_count, state.retain_ms)
-    rearm(%{state | rows: max(state.rows - gone, 0)})
+    gone = prune(state)
+    rearm(thin(%{state | rows: max(state.rows - gone, 0)}))
   end
 
-  # Gone: what every server has, past the retention floor (`retain_count` rows
-  # and `retain_ms` milliseconds). Nobody joined: nobody waits for anything.
+  # Gone: what every server has and is past its time (`retain_ms`), the
+  # latest `retain_count` excepted. Nobody joined: nobody waits for anything.
   # How many rows that was.
-  defp prune(db, retain_count, retain_ms) do
+  #
+  # Asked at every acknowledgement, several times a second, with tens of
+  # thousands of rows in the file. The oldest rows are at the front, so each
+  # question stops at the first few it reads.
+  defp prune(%{db: db} = state) do
     case scalar(db, "SELECT MIN(acked) FROM servers", []) do
       nil ->
         query(db, "DELETE FROM events", [])
 
-      low when retain_count <= 0 and retain_ms <= 0 ->
-        query(db, "DELETE FROM events WHERE seq <= ?1", [low])
-
       low ->
-        cutoff = System.os_time(:millisecond) - max(retain_ms, 0)
-        keep = max(retain_count, 0)
+        since = System.os_time(:millisecond) - state.retain_ms
 
-        query(
-          db,
-          """
-          DELETE FROM events
-          WHERE seq <= ?1
-            AND stored_at < ?2
-            AND seq NOT IN (
-              SELECT seq FROM events WHERE seq <= ?1 ORDER BY seq DESC LIMIT ?3
-            )
-          """,
-          [low, cutoff, keep]
-        )
+        fresh =
+          scalar(db, "SELECT seq FROM events WHERE stored_at > ?1 ORDER BY seq LIMIT 1", [since])
+
+        floor =
+          scalar(
+            db,
+            "SELECT seq FROM events WHERE seq <= ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2",
+            [low, state.retain_count]
+          )
+
+        last = Enum.min([low, (fresh || @no_limit) - 1, floor || 0])
+        query(db, "DELETE FROM events WHERE seq <= ?1", [last])
     end
 
     {:ok, changes} = Sqlite3.changes(db)
     changes
+  end
+
+  # More rows every server has than are kept for a spare: the oldest go, clock
+  # readings first. Counting them reads them all, so it is done only when
+  # there can be too many: since the last count there are at most as many more
+  # as `low` has moved on.
+  defp thin(state) do
+    case scalar(state.db, "SELECT MIN(acked) FROM servers", []) do
+      low when is_integer(low) and low > state.thin_at -> thin(state, low)
+      _not_yet -> state
+    end
+  end
+
+  defp thin(%{db: db, retain_max: most} = state, low) do
+    had = scalar(db, "SELECT COUNT(*) FROM events WHERE seq <= ?1", [low])
+    clocks = drop_oldest(db, had - most, @clock_only, low)
+    others = drop_oldest(db, had - clocks - most, "1", low)
+    gone = clocks + others
+    room = most - (had - gone) + max(div(most, 20), 1)
+    %{state | rows: state.rows - gone, thin_at: low + room}
   end
 
   # --- the file ----------------------------------------------------------------

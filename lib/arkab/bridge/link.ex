@@ -319,9 +319,10 @@ defmodule Arkab.Bridge.Link do
 
   defp message(%{"type" => "welcome", "seen" => seen}, state) when is_integer(seen) do
     # A server that has seen less than this bridge was acked (restored from a
-    # backup) is believed: what is still queued above its number is sent, and
-    # the board state goes out again below. What was already pruned is gone,
-    # and the status page says by how much the server is behind.
+    # backup, or its spare) is believed: what is still kept above its number
+    # is sent, and waits for its acknowledgement again (`Store.behind/2`); the
+    # board state goes out again below. What was already pruned is gone, and
+    # the status page says by how much the server is behind.
     state = cancel_handshake_timer(state)
     behind = max(state.acked - seen, 0)
 
@@ -329,7 +330,13 @@ defmodule Arkab.Bridge.Link do
       do: Logger.warning("arkab: #{state.active_url} is behind by #{behind} events (restored?)")
 
     acked = if behind > 0, do: seen, else: max(state.acked, seen)
-    if acked > state.server.acked, do: Store.ack(state.id, acked)
+
+    cond do
+      behind > 0 -> Store.behind(state.id, seen)
+      acked > state.server.acked -> Store.ack(state.id, acked)
+      true -> :ok
+    end
+
     Process.send_after(self(), :ping, @ping_ms)
 
     %{

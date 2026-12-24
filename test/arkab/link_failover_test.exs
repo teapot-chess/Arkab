@@ -109,6 +109,44 @@ defmodule Arkab.LinkFailoverTest do
     assert [%{up?: true, active_url: ^spare_url}] = Bridge.status().servers
   end
 
+  # The spare's copy is a little old and the failover took a while: what it
+  # has not had is older than the bridge keeps confirmed events for. It is
+  # waiting for a server again, so nothing of it may go before it is sent.
+  test "a long resend to a spare is whole, however old its events are", %{dir: dir} do
+    spare = FakeServer.start(codes: ["B"])
+    spare_url = "ws://127.0.0.1:#{spare.port}/bridge/link"
+    primary = FakeServer.start(codes: ["A"], backup_url: spare_url)
+    FakeServer.set(spare, :key, FakeServer.get(primary, :key))
+
+    start_supervised!({Bridge, data_dir: dir, name: "hall", sources: []}, id: Bridge)
+    {:ok, id} = Bridge.join(FakeServer.link(primary, "A"))
+    eventually(fn -> match?([%{up?: true}], Bridge.status().servers) end)
+
+    # More than fits in flight at once (1000).
+    for t <- 1..3_000, do: Store.append("COM3", t, nil, :connected)
+    Store.sync()
+    eventually(fn -> Store.server(id).acked == 3_000 end)
+
+    FakeServer.set(spare, :seen, 100)
+
+    capture_log(fn ->
+      FakeServer.down(primary)
+      age(dir, 3_600_000)
+      eventually(fn -> FakeServer.get(spare, :seen) == 3_000 end, 20_000)
+    end)
+
+    assert Enum.to_list(101..3_000) -- FakeServer.seqs(spare) == []
+    assert Store.server(id).acked == 3_000
+  end
+
+  # Everything in the queue file happened `ms` earlier than it says.
+  defp age(dir, ms) do
+    {:ok, db} = Exqlite.Sqlite3.open(Path.join(dir, "arkab.db"))
+    Exqlite.Sqlite3.set_busy_timeout(db, 5_000)
+    :ok = Exqlite.Sqlite3.execute(db, "UPDATE events SET stored_at = stored_at - #{ms}")
+    Exqlite.Sqlite3.close(db)
+  end
+
   test "redirect frame switches URL without resetting acked", %{dir: dir} do
     spare = FakeServer.start(codes: ["B"])
     spare_url = "ws://127.0.0.1:#{spare.port}/bridge/link"

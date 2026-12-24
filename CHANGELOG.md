@@ -15,6 +15,7 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+- [Security] **Built with Erlang/OTP 29.2.1.** Until now 29.0.5, whose TLS client could be made to accept a server that shows no certificate (CVE-2026-89422, critical, fixed in 29.1.1): somebody on the same network could pose as the Alnasl server and read the bridge's key.
 - [Change] **What every server has is kept for ten minutes, not two.** A spare server starts from a copy that is a little behind; the bridge sends it what it lacks. Ten minutes leaves room for a slow failover. There is a limit: about 50,000 events, 5 MB; clock readings go before moves.
 - [Fix] **A long resend after a failover no longer loses its tail.** The bridge kept counting the events as acknowledged while it was sending them again, so the first answer of the spare deleted what was past its time, sent or not. They now wait until the spare has them. Events that every server had already are no longer counted as thrown away when the queue is full.
 - [Security] **`plug` 1.21.0** (EEF-CVE-2026-155471, low: another user of the same computer could read a file while it was being uploaded). Arkab takes no uploads.

@@ -26,6 +26,14 @@ defmodule Arkab.StoreTest do
     id
   end
 
+  # Everything in the file was stored `ms` earlier than it says.
+  defp age(path, ms) do
+    {:ok, db} = Exqlite.Sqlite3.open(path)
+    Exqlite.Sqlite3.set_busy_timeout(db, 5_000)
+    :ok = Exqlite.Sqlite3.execute(db, "UPDATE events SET stored_at = stored_at - #{ms}")
+    Exqlite.Sqlite3.close(db)
+  end
+
   test "a bridge joined to nobody keeps nothing", %{path: path} do
     {store, _pid} = start(path)
     Store.append(store, "COM3", 1, nil, {:position, Board.start()})
@@ -314,6 +322,102 @@ defmodule Arkab.StoreTest do
 
       assert Store.waiting(name) == 0
       assert Store.stored(name) == 6
+    end
+
+    test "keeps what every server has for ten minutes, and the latest 200 longer", %{path: path} do
+      {store, _pid} = start(path)
+      a = join(store, "ws://a")
+      for t <- 1..500, do: Store.append(store, "COM3", t, nil, {:poll, :missed})
+      Store.sync(store)
+
+      age(path, 9 * 60_000)
+      Store.ack(store, a, 499)
+      assert Store.stored(store) == 500
+
+      age(path, 2 * 60_000)
+      Store.ack(store, a, 500)
+      assert Store.pending(store, 0, 1_000) |> Enum.map(& &1["s"]) == Enum.to_list(301..500)
+    end
+
+    test "never more of it than the limit: clock readings go first, moves last", %{path: path} do
+      name = :"store_#{System.unique_integer([:positive])}"
+      start_supervised!({Store, path: path, name: name, retain_max: 100}, id: name)
+      a = join(name, "ws://a")
+
+      # Every tenth is a position.
+      for t <- 1..600 do
+        event =
+          if rem(t, 10) == 0,
+            do: {:position, Board.start()},
+            else: {:clock, %{white_ms: t, black_ms: t, running: :white}}
+
+        Store.append(name, "COM3", t, nil, event)
+      end
+
+      Store.sync(name)
+
+      # What nobody has had yet is not counted, however much it is.
+      Store.ack(name, a, 50)
+      assert Store.stored(name) == 600
+
+      # One acknowledgement at a time: it never gets far over the limit.
+      for seq <- 51..600 do
+        Store.ack(name, a, seq)
+        assert Store.stored(name) - Store.waiting(name) <= 106
+      end
+
+      kept = Store.pending(name, 0, 1_000)
+      positions = for %{"s" => seq, "e" => %{"k" => kind}} <- kept, kind != "clk", do: seq
+      assert positions == Enum.to_list(10..600//10)
+      assert List.last(kept)["s"] == 600
+      assert Store.health(name) == %{dropped: 0, error: nil}
+    end
+
+    test "a server that is behind waits again, and nothing it lacks goes", %{path: path} do
+      name = :"store_#{System.unique_integer([:positive])}"
+
+      start_supervised!({Store, path: path, name: name, retain_count: 0, retain_ms: 60_000},
+        id: name
+      )
+
+      a = join(name, "ws://a")
+      for t <- 1..10, do: Store.append(name, "COM3", t, nil, {:poll, :missed})
+      Store.sync(name)
+      Store.ack(name, a, 10)
+
+      Store.behind(name, a, 4)
+      assert Store.waiting(name) == 6
+      age(path, 120_000)
+      Store.ack(name, a, 6)
+      assert Store.pending(name, 0, 100) |> Enum.map(& &1["s"]) == [7, 8, 9, 10]
+
+      # Only ever back: a server further on is not put forward by this.
+      Store.behind(name, a, 9)
+      assert Store.server(name, a).acked == 6
+    end
+
+    test "a full queue gives up what every server has first, and does not call it lost", %{
+      path: path
+    } do
+      name = :"store_#{System.unique_integer([:positive])}"
+      start_supervised!({Store, path: path, name: name, soft_cap: 40, hard_cap: 60}, id: name)
+      a = join(name, "ws://a")
+
+      clocks = fn range ->
+        for t <- range,
+            do: Store.append(name, "COM3", t, nil, {:clock, %{white_ms: t, black_ms: t}})
+
+        Store.sync(name)
+      end
+
+      clocks.(1..30)
+      Store.ack(name, a, 30)
+      clocks.(31..60)
+      assert Store.waiting(name) == 30
+      assert Store.health(name).dropped == 0
+
+      ExUnit.CaptureLog.capture_log(fn -> clocks.(61..100) end)
+      assert Store.health(name).dropped > 0
     end
 
     test "stores backup_url and update_server_url preserves acked", %{path: path} do

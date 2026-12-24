@@ -15,6 +15,9 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+- [Change] **What every server has is kept for ten minutes, not two.** A spare server starts from a copy that is a little behind; the bridge sends it what it lacks. Ten minutes leaves room for a slow failover. There is a limit: about 50,000 events, 5 MB; clock readings go before moves.
+- [Fix] **A long resend after a failover no longer loses its tail.** The bridge kept counting the events as acknowledged while it was sending them again, so the first answer of the spare deleted what was past its time, sent or not. They now wait until the spare has them. Events that every server had already are no longer counted as thrown away when the queue is full.
+
 ## [0.7.11] - 2026-12-20
 
 - [Feature] **Stable Linux USB serial identity and hotplug re-enumeration recovery.** `Arkab.Transport.Uart` resolves `/dev/serial/by-path` and `/dev/serial/by-id` symlinks on Linux (keeping raw device fallback where symlinks are absent) and tracks USB fingerprints per port. When a configured `/dev/ttyUSB*` or `/dev/ttyACM*` disappears (`:enoent`) after a USB hub brownout, Arkab scans for a newly appeared matching serial port (by `by-path`, `by-id`/serial number, unique USB vendor/product ID, or single-adapter replacement) and reopens it automatically.

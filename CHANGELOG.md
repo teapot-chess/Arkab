@@ -15,6 +15,8 @@ tagged so that a version can be skimmed:
 
 ## [Unreleased]
 
+## [0.7.12] - 2026-12-25
+
 - [Security] **Built with Erlang/OTP 29.2.1.** Until now 29.0.5, whose TLS client could be made to accept a server that shows no certificate (CVE-2026-89422, critical, fixed in 29.1.1): somebody on the same network could pose as the Alnasl server and read the bridge's key.
 - [Change] **What every server has is kept for ten minutes, not two.** A spare server starts from a copy that is a little behind; the bridge sends it what it lacks. Ten minutes leaves room for a slow failover. There is a limit: about 50,000 events, 5 MB; clock readings go before moves.
 - [Fix] **A damaged answer from a loop is in the recording.** Only good answers were written down, so the recording of a bad cable showed a board in perfect health. The question and the bytes that came back are kept now; plain silence still leaves nothing, because nothing is what it said.

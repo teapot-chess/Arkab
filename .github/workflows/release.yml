@@ -41,6 +41,10 @@ on:
         description: "Build, sign and notarise only the Mac apps; publish nothing (for testing the signing)"
         type: boolean
         default: false
+      without_mac:
+        description: "Publish without the Mac apps (GitHub had no Mac to build them on)"
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -130,6 +134,7 @@ jobs:
           PUBLISH: ${{ steps.ver.outputs.publish }}
           EVENT: ${{ github.event_name }}
           MAC_ONLY: ${{ inputs.mac_only }}
+          WITHOUT_MAC: ${{ inputs.without_mac }}
         run: |
           set -euo pipefail
           # linux_x86_64 stays on the GitHub-hosted ubuntu-22.04 runner: the release
@@ -148,6 +153,9 @@ jobs:
           # A hand-started run that only wants the Mac apps signed.
           if [ "${MAC_ONLY:-false}" = true ]; then
             matrix=$(echo "$matrix" | jq -c '[.[] | select(.macos_min)]')
+          fi
+          if [ "${WITHOUT_MAC:-false}" = true ]; then
+            matrix=$(echo "$matrix" | jq -c '[.[] | select(.macos_min | not)]')
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "$matrix" | jq .
@@ -778,17 +786,19 @@ jobs:
         if: needs.plan.outputs.publish == 'true'
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          WITHOUT_MAC: ${{ inputs.without_mac }}
         run: |
           set -euo pipefail
           cd dist
 
+          macs="arkab-macos-aarch64.zip arkab-macos-x86_64.zip"
+          [ "$WITHOUT_MAC" = true ] && macs=""
           for needed in \
             Arkab-Setup.exe \
             arkab-windows-x86_64-portable.zip \
             arkab-linux-x86_64.tar.gz \
             arkab-linux-aarch64.tar.gz \
-            arkab-macos-aarch64.zip \
-            arkab-macos-x86_64.zip \
+            $macs \
             install.sh update.sh uninstall.sh \
             releases.win.json \
             "ArkabApp-${VERSION}-full.nupkg"; do

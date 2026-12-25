@@ -530,7 +530,11 @@ defmodule Arkab.Driver.DgtBus do
 
     state =
       if is_map_key(state.boards, waiting.address),
-        do: update_in(state.boards[waiting.address], &missed(&1, state)),
+        do:
+          update_in(
+            state.boards[waiting.address],
+            &(&1 |> damage_into_capture(waiting) |> missed(state))
+          ),
         else: state
 
     state = if waiting.kind == :history, do: history_missed(state, waiting.address), else: state
@@ -824,6 +828,13 @@ defmodule Arkab.Driver.DgtBus do
     Driver.emit(board.owner, board.id, {:raw, :rx, waiting.rx})
     board
   end
+
+  # Something came back and it was no answer: damaged, cut off, or two boards
+  # at once. That is what a recording of a bad line is for, and it is never
+  # sixty a second: a question waits out its time first. Silence has no bytes
+  # to keep; the miss says it.
+  defp damage_into_capture(board, %{rx: <<>>}), do: board
+  defp damage_into_capture(board, waiting), do: into_capture(board, %{waiting | kind: nil}, nil)
 
   # The board's whole memory since it was switched on: not news.
   defp take(board, :flush, _message, _address, _t, _state),

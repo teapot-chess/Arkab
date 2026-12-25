@@ -133,6 +133,42 @@ defmodule Arkab.DgtBusTest do
     assert log =~ "damaged (bad checksum)"
   end
 
+  test "a damaged answer goes into the capture, question and all, before the miss" do
+    capture_log(fn ->
+      {port, bus} = start_loop({Mangled, boards()}, "KEPT")
+      id = "#{port}#6310"
+      assert wait_for(fn -> stats(bus)[6310].missed > 0 end, 8_000)
+
+      # In the order it happened: what was asked, what came back, no answer.
+      kept =
+        Stream.repeatedly(fn ->
+          receive do
+            {:driver, ^id, {:raw, _, _} = event} -> event
+            {:driver, ^id, {:poll, :missed}} -> :missed
+          after
+            0 -> nil
+          end
+        end)
+        |> Enum.take_while(& &1)
+
+      before = Enum.take_while(kept, &(&1 != :missed))
+      assert [{:raw, :tx, asked}, {:raw, :rx, damaged}] = Enum.take(before, -2)
+      assert {_kind, 6310} = Arkab.Dgt.Bus.decode_command(asked)
+      assert {[{:bad_checksum, 6310} | _], _rest} = Arkab.Dgt.Bus.parse(damaged)
+    end)
+  end
+
+  test "a board that says nothing leaves a miss and no bytes" do
+    capture_log(fn ->
+      # Only the new board is on the line; the old one's questions meet silence.
+      {port, bus} = start_loop({Emulator, tl(boards())}, "SILENT")
+      id = "#{port}#6310"
+      assert wait_for(fn -> stats(bus)[6310].missed > 2 end, 8_000)
+      assert_received {:driver, ^id, {:poll, :missed}}
+      refute_received {:driver, ^id, {:raw, _, _}}
+    end)
+  end
+
   test "a long answer that dies on a zero byte is a line without DTR and RTS" do
     # The real one: a board dump (0x83, 70 bytes declared) that stopped after 13.
     cut = Base.decode16!("830046354f0203040506040300", case: :lower)

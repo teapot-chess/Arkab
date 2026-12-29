@@ -71,9 +71,9 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$GH_TOKEN" ] || { echo "::error::the secret SOURCE_TOKEN is not set"; exit 1; }
-          sha=$(gh api "repos/teapot-chess/arkab-next/commits/${REF}" --jq .sha) ||
+          sha=$(gh api "repos/teapot-chess/arkab-src/commits/${REF}" --jq .sha) ||
             { echo "::error::cannot read '${REF}': a wrong name, or SOURCE_TOKEN has run out"; exit 1; }
-          on_main=$(gh api "repos/teapot-chess/arkab-next/compare/main...${sha}" --jq .ahead_by)
+          on_main=$(gh api "repos/teapot-chess/arkab-src/compare/main...${sha}" --jq .ahead_by)
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
           echo "on_main=$([ "$on_main" = 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
@@ -88,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           git init -q .
-          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-next.git "$SHA"
+          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-src.git "$SHA"
           git checkout -q FETCH_HEAD
           rm -f .git/FETCH_HEAD
 
@@ -210,7 +210,7 @@ jobs:
         run: |
           set -euo pipefail
           git init -q .
-          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-next.git "$SHA"
+          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-src.git "$SHA"
           git checkout -q FETCH_HEAD
           rm -f .git/FETCH_HEAD
 
@@ -864,7 +864,7 @@ jobs:
         run: |
           set -euo pipefail
           git init -q .
-          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-next.git "$SHA"
+          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-src.git "$SHA"
           git checkout -q FETCH_HEAD
           rm -f .git/FETCH_HEAD
 

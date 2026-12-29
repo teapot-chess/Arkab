@@ -1,0 +1,954 @@
+name: Build and release
+
+# Builds what people download: the Windows installer and its update feed, the
+# Windows portable zip, the Linux archives for x86_64 and arm64, and the Mac
+# app for Apple Silicon and Intel. Each on its own kind of machine, and each
+# started once to see that it answers.
+#
+# Arkab's source is private, and this repository is not. So:
+#
+#   - the source is fetched with SOURCE_TOKEN, which can only read, and only
+#     the steps that fetch something get to see it;
+#   - nothing is cached but Erlang itself: whoever can open a pull request
+#     here can read the caches, and `deps` holds source;
+#   - what the compiler says stays off the log: its messages quote the code;
+#   - a trial build uploads nothing: anybody can download an artifact.
+#
+# Started by hand only. It publishes when `publish` is ticked, the commit is on
+# the source's `main`, mix.exs names a version that has no release here yet,
+# and the changelog has a section for exactly that version. Otherwise it is a
+# trial: everything is built and started, and thrown away.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "What to build: a branch or commit of the source"
+        type: string
+        default: main
+      publish:
+        description: "Publish the release (off: a trial build that uploads nothing)"
+        type: boolean
+        default: false
+      mac_only:
+        description: "Only the Mac apps, for trying the signing (never publishes)"
+        type: boolean
+        default: false
+      without_mac:
+        description: "Leave the Mac apps out (GitHub had no Mac to build them on)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# Read-only everywhere but in the one job that publishes.
+permissions:
+  contents: read
+
+jobs:
+  # Which version this is, whether it will be published, and so which
+  # targets to build. The release job reads the answer from here.
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+      publish: ${{ steps.ver.outputs.publish }}
+      sha: ${{ steps.src.outputs.sha }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      # One commit for every machine below, whatever is pushed meanwhile.
+      - name: Which commit
+        id: src
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::the secret SOURCE_TOKEN is not set"; exit 1; }
+          sha=$(gh api "repos/teapot-chess/arkab-next/commits/${REF}" --jq .sha) ||
+            { echo "::error::cannot read '${REF}': a wrong name, or SOURCE_TOKEN has run out"; exit 1; }
+          on_main=$(gh api "repos/teapot-chess/arkab-next/compare/main...${sha}" --jq .ahead_by)
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "on_main=$([ "$on_main" = 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      # Not actions/checkout: it prints the title of the commit it fetched.
+      - name: Fetch the source
+        shell: bash
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SOURCE_TOKEN }}@github.com/teapot-chess/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/teapot-chess/
+          SHA: ${{ steps.src.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-next.git "$SHA"
+          git checkout -q FETCH_HEAD
+          rm -f .git/FETCH_HEAD
+
+      - name: Work out which version this is, and whether to publish it
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish && !inputs.mac_only }}
+          ON_MAIN: ${{ steps.src.outputs.on_main }}
+        run: |
+          set -euo pipefail
+
+          version=$(grep -m1 "version:" mix.exs | cut -d'"' -f2)
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Could not read a version out of mix.exs" >&2
+            exit 1
+          fi
+          tag="v${version}"
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+          publish="$PUBLISH"
+
+          if [ "$publish" = true ] && [ "$ON_MAIN" != true ]; then
+            echo "::error::only a commit on the source's main is published"
+            exit 1
+          fi
+
+          if gh release view "${tag}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists - nothing to publish."
+            publish=false
+          fi
+
+          # The notes are the changelog's section for this version, and a
+          # version without one is not released: "## [Unreleased]" is work
+          # in progress, whatever mix.exs says.
+          sh tools/release_notes.sh "$version" > release_notes.md || true
+          if [ "$publish" = true ] && [ ! -s release_notes.md ]; then
+            echo "::notice::CHANGELOG.md has no section '## [${version}]' - not publishing."
+            publish=false
+          fi
+
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
+      # Linux on Ubuntu 22.04, not 24.04, and that is the point: the Erlang
+      # runtime inside the archive is linked against the C library of the
+      # machine that built it, and runs on that version or newer. 22.04 has
+      # glibc 2.35; Debian 12 and Raspberry Pi OS "Bookworm" have 2.36. An
+      # archive built on 24.04 (2.39) would not start on the Pi it is meant
+      # for. install.sh checks for 2.35 and says so. The arm64 runner is
+      # GitHub's own, free for public repositories; a Pi is arm64 (with the
+      # 64-bit system; there is no 32-bit build). macOS: Arkab.app, zipped -
+      # docs/macos.md. No Windows on ARM: Erlang publishes no build for it,
+      # and the x86_64 one runs under Windows' own emulation.
+      #
+      # `macos_min` is the oldest macOS the build promises. The Intel one is
+      # the only reason to read docs/macos.md, "Intel Macs".
+      #
+      - name: Choose the targets
+        id: matrix
+        env:
+          MAC_ONLY: ${{ inputs.mac_only }}
+          WITHOUT_MAC: ${{ inputs.without_mac }}
+        run: |
+          set -euo pipefail
+          # linux_x86_64 stays on the GitHub-hosted ubuntu-22.04 runner: the release
+          # binary keeps its older glibc baseline. ubuntu-24.04-arm is ARM (the VM is x64).
+          base='[
+            {"runner":"ubuntu-22.04","target":"linux-x86_64"},
+            {"runner":"ubuntu-22.04-arm","target":"linux-aarch64"},
+            {"runner":"windows-latest","target":"windows-x86_64"},
+            {"runner":"macos-15","target":"macos-aarch64","macos_min":"11.0"},
+            {"runner":"macos-15-intel","target":"macos-x86_64","macos_min":"10.13"}
+          ]'
+          matrix=$(echo "$base" | jq -c .)
+          # A hand-started run that only wants the Mac apps signed.
+          if [ "${MAC_ONLY:-false}" = true ]; then
+            matrix=$(echo "$matrix" | jq -c '[.[] | select(.macos_min)]')
+          fi
+          if [ "${WITHOUT_MAC:-false}" = true ]; then
+            matrix=$(echo "$matrix" | jq -c '[.[] | select(.macos_min | not)]')
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$matrix" | jq .
+
+  build:
+    name: ${{ matrix.target }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    env:
+      MIX_ENV: prod
+      # The serial library, on every system: a box that cannot open a
+      # serial port is a simulator. (On Linux it is on anyway.)
+      ARKAB_UART: "1"
+      # One OTP everywhere. On Linux and Windows setup-beam installs it; on
+      # the Mac rel/macos/build_otp.sh compiles it, with this OpenSSL and
+      # this exact Elixir (setup-beam's "1.20" is the newest 1.20 there).
+      OTP_VERSION: "29.2.1"
+      OPENSSL_VERSION: "3.5.9"
+      ELIXIR_VERSION: "1.20.4"
+
+    steps:
+      # Not actions/checkout: it prints the title of the commit it fetched.
+      - name: Fetch the source
+        shell: bash
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SOURCE_TOKEN }}@github.com/teapot-chess/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/teapot-chess/
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-next.git "$SHA"
+          git checkout -q FETCH_HEAD
+          rm -f .git/FETCH_HEAD
+
+      # Not on the Mac: setup-beam installs erlef/otp_builds there, built on
+      # the newest runner for the newest macOS, and every program in it
+      # said "macOS 15 or newer". A Mac on 14 would not open the app.
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        if: runner.os != 'macOS'
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          elixir-version: "1.20"
+
+      # Everything compiled on the Mac - the runtime, the SQLite NIF, the
+      # serial program - for the target's oldest macOS (11, the first with
+      # Apple Silicon, or the Intel build's), rather than clang's default of
+      # the runner's own version. EXQLITE_FORCE_BUILD (config/config.exs):
+      # the precompiled SQLite NIF wants macOS 14.
+      - name: Build for ${{ matrix.macos_min }} and newer (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_min }}" >> "$GITHUB_ENV"
+          echo "EXQLITE_FORCE_BUILD=true" >> "$GITHUB_ENV"
+
+      # Erlang/OTP and OpenSSL from source take a while; only the first run
+      # with a given set of versions pays. The script is in the key, so a
+      # change to how it builds is a new build too.
+      - name: Cache Erlang/OTP for macOS ${{ matrix.macos_min }} (macOS)
+        if: runner.os == 'macOS'
+        id: otp-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/otp-macos
+          key: otp-${{ env.OTP_VERSION }}-openssl-${{ env.OPENSSL_VERSION }}-elixir-${{ env.ELIXIR_VERSION }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('rel/macos/build_otp.sh') }}
+
+      - name: Build Erlang/OTP and OpenSSL from source (macOS, not cached yet)
+        if: runner.os == 'macOS' && steps.otp-cache.outputs.cache-hit != 'true'
+        run: sh rel/macos/build_otp.sh "$HOME/otp-macos"
+
+      - name: Put Erlang/OTP and Elixir on the PATH (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo "$HOME/otp-macos/otp/bin" >> "$GITHUB_PATH"
+          echo "$HOME/otp-macos/elixir/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/otp-macos/otp/bin:$HOME/otp-macos/elixir/bin:$PATH"
+          mix local.hex --force
+          mix local.rebar --force
+          elixir --version
+
+      # The launcher (rel/windows/launcher.c) is compiled with `zig cc`.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: runner.os == 'Windows'
+        with:
+          version: 0.15.2
+          # It would hold what was compiled here.
+          use-cache: false
+
+      - name: Check the C toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          gcc --version | Select-Object -First 1
+          mingw32-make --version | Select-Object -First 1
+
+      # Velopack's own library, which the launcher loads when the arbiter
+      # has said yes to an update. The same version as `vpk` below, and held
+      # to the checksum of that exact file: a different file fails here,
+      # loudly, and does not ship. (Version, address and checksum are the
+      # ones OpenPairings' workflow uses.)
+      - name: Fetch velopack_libc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "1.2.0"
+          $url = "https://github.com/velopack/velopack/releases/download/$version/velopack_libc_$version.zip"
+          $expected = "547262ed7a1ab1ff62f580aa53851ede2f1a451ac61b8974eb7bc01117488835"
+          $zip = Join-Path $env:RUNNER_TEMP "velopack_libc.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "velopack_libc"
+
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) {
+            throw "velopack_libc_$version.zip: expected $expected, got $actual"
+          }
+
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+
+          # Under the name in the DLL's own export table, which is not the
+          # name of the file in the zip.
+          $dll = Join-Path $dir "lib\velopack_libc_win_x64_msvc.dll"
+          if (-not (Test-Path $dll)) { throw "No lib\velopack_libc_win_x64_msvc.dll in the zip." }
+          Copy-Item -Path $dll -Destination "rel\windows\velopack_libc.dll" -Force
+
+      - name: Fetch the dependencies
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SOURCE_TOKEN }}@github.com/teapot-chess/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/teapot-chess/
+        run: mix deps.get --only prod --check-locked
+
+      # circuits_uart lists ports with IOKit's kIOMainPortDefault, which
+      # exists from macOS 12. Built with a new SDK for an older target the
+      # symbol is weak, so on 10.13-11 it is a null address and the serial
+      # program dies with a segfault the moment it is asked for the ports:
+      # "no serial devices found" on a 10.14 MacBook, 2026-11-21. The value
+      # was always MACH_PORT_NULL (the old kIOMasterPortDefault is the same
+      # zero), so say that. The compiled copy goes too, or the cache brings
+      # the broken one back.
+      - name: Serial ports on macOS before 12 (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          f=deps/circuits_uart/src/uart_enum_osx.c
+          [ -f "$f" ] || { echo "::error::no $f: was circuits_uart left out?"; exit 1; }
+          if grep -q kIOMainPortDefault "$f"; then
+            sed -i '' 's/kIOMainPortDefault/MACH_PORT_NULL/g' "$f"
+            rm -rf _build/prod/lib/circuits_uart
+          fi
+          ! grep -q kIOMainPortDefault "$f"
+
+      # What the compiler says goes to a file: it quotes the code it is about.
+      # The log gets the message and the place, enough to look it up.
+      - name: Compile and build the release
+        if: runner.os != 'Windows'
+        run: |
+          quiet() {
+            if "$@" > "$RUNNER_TEMP/build.log" 2>&1; then
+              echo "$*: done"
+            else
+              grep -E '^\*\* |error:|::error::|└─' "$RUNNER_TEMP/build.log" | head -40 || true
+              echo "::error::$* failed"
+              exit 1
+            fi
+          }
+          quiet mix compile
+          quiet mix release arkab --overwrite
+
+      - name: Compile and build the release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          function Quiet($name, $what) {
+            $log = Join-Path $env:RUNNER_TEMP "build.log"
+            & $what *> $log
+            if ($LASTEXITCODE -ne 0) {
+              Select-String -Path $log -Pattern '^\*\* |error:|::error::' | Select-Object -First 40 | ForEach-Object { $_.Line }
+              Write-Host "::error::$name failed"
+              exit 1
+            }
+            Write-Host "${name}: done"
+          }
+          Quiet "mix compile" { mix compile }
+          Quiet "mix release arkab --overwrite" { mix release arkab --overwrite }
+
+      # The programs ship compiled, without the source or the debug data it can
+      # be read back from. On every machine: each builds its own.
+      - name: Check that no source is in it
+        shell: bash
+        run: |
+          set -euo pipefail
+          rel=_build/prod/rel/arkab
+          cat > "$RUNNER_TEMP/no_source.exs" <<'EOF'
+          [rel] = System.argv()
+          ours = Path.wildcard(rel <> "/lib/{alnasl,arkab}*") |> Enum.filter(&File.dir?/1)
+          files = Enum.flat_map(ours, &Path.wildcard(&1 <> "/**/*"))
+          beams = Enum.filter(files, &String.ends_with?(&1, ".beam"))
+
+          # The database's migrations are run from their source.
+          source =
+            Enum.filter(files, fn file ->
+              Path.extname(file) in ~w(.ex .exs .heex .erl .hrl .jsonl) and
+                not String.contains?(file, "/priv/repo/migrations/")
+            end)
+
+          readable =
+            Enum.filter(beams, fn beam ->
+              {:ok, _module, chunks} = :beam_lib.all_chunks(File.read!(beam))
+              Enum.any?(chunks, fn {id, _data} -> id in [~c"Dbgi", ~c"Abst", ~c"Docs"] end)
+            end)
+
+          IO.puts("#{length(ours)} of our own packages, #{length(beams)} compiled files")
+          IO.puts("#{length(source)} source files, #{length(readable)} files with debug data or docs")
+          if beams == [] or source != [] or readable != [], do: System.halt(1)
+          EOF
+          elixir "$RUNNER_TEMP/no_source.exs" "$rel" ||
+            { echo "::error::the release holds source, or data it can be read from"; exit 1; }
+
+      # What must be in it, per system. A step that skipped itself in
+      # mix.exs (no zig, no DLL) is a warning there and a failure here.
+      - name: Check the release is whole (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rel = "_build\prod\rel\arkab"
+
+          foreach ($needed in @("Arkab.exe", "Arkab.bat", "velopack_libc.dll", "VERSION", "bin\arkab.bat")) {
+            if (-not (Test-Path (Join-Path $rel $needed))) { throw "The release has no $needed." }
+          }
+
+          if (-not (Get-ChildItem "$rel\lib\circuits_uart-*\priv\circuits_uart.exe")) {
+            throw "The release has no serial program (circuits_uart.exe)."
+          }
+
+          if (-not (Get-ChildItem "$rel\erts-*\bin\vcruntime140.dll")) {
+            throw "The release has no C runtime beside erl.exe."
+          }
+
+          # Subsystem 2 is "Windows": no console window. One linker flag,
+          # invisible in the source, and a black window on an arbiter's
+          # screen when it is lost.
+          $bytes = [System.IO.File]::ReadAllBytes((Join-Path $rel "Arkab.exe"))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 92)
+          if ($subsystem -ne 2) { throw "Arkab.exe has subsystem $subsystem, not 2: it would show a console window." }
+
+          $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path "$rel\Arkab.exe")).FileVersion
+          Write-Host "Arkab.exe $version"
+
+      - name: Check the release is whole (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          rel=_build/prod/rel/arkab
+
+          for needed in bin/arkab VERSION arkab.sh install.sh update.sh uninstall.sh \
+            arkab.service arkab-update.service arkab-update.path; do
+            [ -e "$rel/$needed" ] || { echo "::error::the release has no $needed"; exit 1; }
+          done
+
+          ls "$rel"/lib/circuits_uart-*/priv/circuits_uart >/dev/null ||
+            { echo "::error::the release has no serial program"; exit 1; }
+
+          # What the runtime needs from the system it will run on.
+          ldd "$rel"/erts-*/bin/beam.smp | sed 's/^/  /'
+          echo "built against: $(getconf GNU_LIBC_VERSION)"
+
+      # Started the way a person starts it: no configuration but a place for
+      # the data and a spare port. It must answer, on all of the box's
+      # addresses (the page is the hall's to look at, ARKAB_LISTEN=local
+      # narrows it) and on that port alone, without Erlang distribution, and the serial library must be
+      # there. RELEASE_TMP is outside the release: what a start writes there
+      # (the cookie secret among it) must not be packed below.
+      - name: Start it and see that it answers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export ARKAB_DATA="$RUNNER_TEMP/arkab-data"
+          export RELEASE_TMP="$RUNNER_TEMP/arkab-tmp"
+          export PORT=4050
+          mkdir -p "$RELEASE_TMP"
+          rel=_build/prod/rel/arkab
+
+          serial=$("$rel/bin/arkab" eval 'IO.puts(Arkab.Transport.Uart.available?())' | tail -n 1)
+          [ "$serial" = true ] || { echo "::error::the serial library does not load: $serial"; exit 1; }
+
+          "$rel/arkab.sh" >"$RUNNER_TEMP/arkab.log" 2>&1 &
+          pid=$!
+
+          body=""
+          for _ in $(seq 1 60); do
+            if body=$(curl -fsS --max-time 5 "http://127.0.0.1:$PORT/help" 2>/dev/null); then break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 2
+          done
+
+          status=0
+          if [ -n "$body" ]; then
+            listeners=$(ss -ltnp)
+            echo "$listeners"
+            if echo "$listeners" | awk '$1=="LISTEN"{print $4}' | grep -q ':4369$'; then
+              echo "::error::epmd is listening: Erlang distribution is on"
+              status=1
+            fi
+            beam=$(echo "$listeners" | awk '$1=="LISTEN" && $NF ~ /beam/ {print $4}' | sort -u)
+            if [ "$beam" != "0.0.0.0:$PORT" ]; then
+              echo "::error::the program listens on '$beam', not on 0.0.0.0:$PORT alone"
+              status=1
+            fi
+          fi
+
+          kill "$pid" 2>/dev/null || true
+
+          case "$body" in
+            *'id="help"'*) echo "the release serves its help page" ;;
+            *) echo "::error::the release did not serve a page"; cat "$RUNNER_TEMP/arkab.log" || true; exit 1 ;;
+          esac
+
+          [ -f "$ARKAB_DATA/arkab.db" ] || { echo "::error::no database in the data directory"; exit 1; }
+          [ ! -e "$rel/tmp" ] || [ -z "$(ls -A "$rel/tmp")" ] || { echo "::error::the start wrote into the release"; exit 1; }
+          exit "$status"
+
+      - name: Start it and see that it answers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:ARKAB_DATA = Join-Path $env:RUNNER_TEMP "arkab-data"
+          $env:RELEASE_TMP = Join-Path $env:RUNNER_TEMP "arkab-tmp"
+          $env:PORT = "4050"
+          New-Item -ItemType Directory -Force -Path $env:RELEASE_TMP | Out-Null
+          $rel = "_build\prod\rel\arkab"
+          $log = Join-Path $env:RUNNER_TEMP "arkab.log"
+
+          $serial = (& "$rel\bin\arkab.bat" eval "IO.puts(Arkab.Transport.Uart.available?())" | Select-Object -Last 1)
+          if ("$serial".Trim() -ne "true") { throw "The serial library does not load: $serial" }
+
+          # Through Arkab.bat, not Arkab.exe: the same release, and a
+          # window on a machine without a desktop tests nothing.
+          $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "$rel\Arkab.bat" -PassThru `
+                    -RedirectStandardOutput $log -RedirectStandardError "$log.err" -NoNewWindow
+
+          $body = $null
+          foreach ($i in 1..60) {
+            try {
+              $body = (Invoke-WebRequest -Uri "http://127.0.0.1:4050/help" -TimeoutSec 5 -UseBasicParsing).Content
+              break
+            } catch {
+              if ($proc.HasExited) { break }
+              Start-Sleep -Seconds 2
+            }
+          }
+
+          $epmd = Get-NetTCPConnection -State Listen -LocalPort 4369 -ErrorAction SilentlyContinue
+          $wide = Get-NetTCPConnection -State Listen -LocalPort 4050 -ErrorAction SilentlyContinue |
+            Where-Object { $_.LocalAddress -ne "0.0.0.0" }
+
+          # A server that already went leaves taskkill nothing to kill, and
+          # its complaint would otherwise become this step's exit code.
+          & taskkill /T /F /PID $proc.Id 2>$null | Out-Null
+          $global:LASTEXITCODE = 0
+
+          if (-not $body -or $body -notmatch 'id="help"') {
+            Write-Host "::error::the release did not serve a page"
+            if (Test-Path $log) { Get-Content $log }
+            if (Test-Path "$log.err") { Get-Content "$log.err" }
+            exit 1
+          }
+          if ($epmd) { throw "epmd is listening: Erlang distribution is on." }
+          if ($wide) { throw "The program listens on something other than 0.0.0.0:4050." }
+          if (Test-Path "$rel\tmp") {
+            if (Get-ChildItem "$rel\tmp" -Recurse -File) { throw "The start wrote into the release." }
+          }
+          Write-Host "the release serves its help page"
+
+      # --- the downloads ---------------------------------------------------
+      # File names without a version, all of them: the download page links
+      # to github.com/.../releases/latest/download/<name>, which only works
+      # for a name that is the same in every release. The version is inside
+      # (VERSION, the window's title, Setup's Properties page).
+
+      - name: Pack the Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          mkdir -p dist
+          # One folder, "arkab", at the top: update.sh and install.sh look
+          # for exactly that.
+          tar -czf "dist/arkab-${{ matrix.target }}.tar.gz" -C _build/prod/rel arkab
+          ls -lh dist
+
+      # The three scripts, also as files of their own: install.sh is what
+      # the one-line install fetches before there is an archive to unpack.
+      # Once, from the x86_64 job - they are the same text on both.
+      - name: Add the installer scripts
+        if: matrix.target == 'linux-x86_64'
+        run: cp rel/linux/install.sh rel/linux/update.sh rel/linux/uninstall.sh dist/
+
+      - name: Pack the Windows portable zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "_build\prod\rel\arkab" -DestinationPath "dist\arkab-${{ matrix.target }}-portable.zip"
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Install vpk (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: dotnet tool install -g vpk --version 1.2.0
+
+      # For the delta package: `vpk pack` makes one only when the previous
+      # version's package is already in the output folder. Best effort: the
+      # first release has no previous one, and a network hiccup here must
+      # not cost a release - without it the update is the full package.
+      - name: Fetch the previous Windows release for delta packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:Path = "$env:USERPROFILE\.dotnet\tools;$env:Path"
+          vpk download github --repoUrl "https://github.com/${{ github.repository }}" --channel win --outputDir installer_out --token $env:GH_TOKEN
+
+          # On a re-run of a published version, "the latest release" is this
+          # one, and `vpk pack` refuses to pack over it.
+          $match = Select-String -Path mix.exs -Pattern 'version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1
+          $version = $match.Matches[0].Groups[1].Value
+          if (Test-Path installer_out) {
+            Get-ChildItem installer_out -Filter "*$version*.nupkg" -ErrorAction SilentlyContinue |
+              ForEach-Object { Remove-Item $_.FullName -Force }
+          }
+          exit 0
+
+      - name: Pack the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:Path = "$env:USERPROFILE\.dotnet\tools;$env:Path"
+          .\rel\windows\build_installer.ps1 -PayloadDir "_build\prod\rel\arkab" -OutputDir installer_out
+
+          # Named, not globbed: the folder also holds Velopack's own notes
+          # (assets.win.json, RELEASES) and, after the download above, the
+          # previous version's package, which is already on its own release.
+          $version = (Get-Content "_build\prod\rel\arkab\VERSION" -Raw).Trim()
+          Copy-Item "installer_out\Arkab-Setup.exe" dist\
+          Copy-Item "installer_out\releases.win.json" dist\
+          Copy-Item "installer_out\ArkabApp-$version-*.nupkg" dist\
+          Get-ChildItem dist | Select-Object Name, Length
+
+      # --- macOS: Arkab.app, zipped ----------------------------------------
+      # The release inside a bundle whose executable is rel/macos/Launcher.swift,
+      # compiled here with swiftc: a Dock icon and a small window that says
+      # Arkab is running and stops it, the browser opened once the site
+      # answers. It runs rel/macos/launcher.sh to start and stop the server. build_app.sh also checks that the
+      # serial program is in, that no binary links to anything but the
+      # system (the runner has Homebrew, the hall's Mac does not), and writes
+      # the oldest macOS they all accept into Info.plist. docs/macos.md.
+      - name: Build Arkab.app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! sh rel/macos/build_app.sh _build/prod/rel/arkab _build/prod/rel > "$RUNNER_TEMP/app.log" 2>&1; then
+            grep -E 'error:|::error::|^[a-z_]+\.sh:' "$RUNNER_TEMP/app.log" | head -40 || true
+            echo "::error::build_app.sh failed"
+            exit 1
+          fi
+
+      # Developer ID signing and notarisation, with the teapot-chess
+      # organisation's secrets. A fork has none of them and gets the ad-hoc
+      # signed app (docs/macos.md) and a warning, not a red build.
+      #
+      # Asked in a step of its own, rather than with the secrets in the job's
+      # `env:` so that a step `if:` could read them: job env reaches every
+      # step, including the third-party actions above, and a signing key is
+      # the last thing to hand them. Only the steps below see a secret.
+      - name: Is Apple signing set up? (macOS)
+        id: apple
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -n "$MACOS_CERT_P12" ] && [ -n "$ASC_KEY_P8" ]; then
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+            echo "Apple signing secrets present - signing and notarising."
+          else
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Apple signing secrets (a fork?) - the app ships ad-hoc signed (docs/macos.md)."
+          fi
+
+      - name: Sign and notarise (macOS, only with Apple secrets)
+        if: runner.os == 'macOS' && steps.apple.outputs.sign == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: sh rel/macos/sign_and_notarize.sh _build/prod/rel/Arkab.app
+
+      # The script deletes its keychain when it ends; this is for when it did
+      # not get to (a cancelled job, a runner that is about to be thrown away
+      # anyway, and the principle of the thing).
+      - name: Delete the temporary keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+      # Gatekeeper's own verdict on the stapled bundle, which must be a
+      # notarised Developer ID one - not merely "accepted", which an ad-hoc
+      # signed app on a runner with the check off would also say.
+      - name: Gatekeeper accepts the stapled app (macOS)
+        if: runner.os == 'macOS' && steps.apple.outputs.sign == 'true'
+        run: |
+          out=$(spctl -a -vvv -t exec _build/prod/rel/Arkab.app 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          echo "$out" | grep -q "source=Notarized Developer ID" || {
+            echo "::error::Gatekeeper did not say 'source=Notarized Developer ID'"
+            exit 1
+          }
+          for i in 1 2 3 4 5; do xcrun stapler validate _build/prod/rel/Arkab.app && break; [ "$i" -lt 5 ] || echo "::warning::stapler could not confirm the ticket online; Gatekeeper decides below"; sleep 20; done
+
+      # `ditto`, which keeps the bundle's modes and signature; a name without
+      # a version, like every other download.
+      - name: Pack the macOS zip
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent _build/prod/rel/Arkab.app "dist/arkab-${{ matrix.target }}.zip"
+          ls -lh dist
+
+      # The zip unpacked as an arbiter unpacks it, the bundle made READ-ONLY
+      # (a fresh download runs from a read-only, translocated copy), and
+      # started through the file Finder runs (with --headless: no window, no
+      # browser). First, that it is a Dock citizen: no LSUIElement, and the
+      # executable a Mach-O program of the architecture it was built for. Then, as on Linux: it answers,
+      # on its one port, without distribution, with the serial library;
+      # and, for the app: a second start leaves at once, SIGTERM to the
+      # launcher stops the server, nothing is left running, the bundle's
+      # seal still verifies (nothing was written into it), and the database
+      # is in the data folder.
+      - name: Start the app and see that it answers (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          check="$RUNNER_TEMP/app-check"
+          rm -rf "$check"
+          mkdir -p "$check"
+          ditto -x -k "dist/arkab-${{ matrix.target }}.zip" "$check"
+          app="$check/Arkab.app"
+          launcher="$app/Contents/MacOS/Arkab"
+          chmod -R a-w "$app"
+
+          export ARKAB_DATA="$RUNNER_TEMP/arkab-app-data"
+          export PORT=4050
+
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+
+          # A Dock icon needs no LSUIElement, and an executable that is a
+          # real program: the compiled launcher, of the target's architecture.
+          plist="$app/Contents/Info.plist"
+          if /usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist" >/dev/null 2>&1; then
+            fail "Info.plist has LSUIElement: the app would have no Dock icon"
+          fi
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")
+          [ "$app/Contents/MacOS/$exe" = "$launcher" ] ||
+            fail "CFBundleExecutable is '$exe', not the launcher this test starts"
+          kind=$(file -b "$launcher")
+          echo "Contents/MacOS/$exe: $kind"
+          case "${{ matrix.target }}" in
+            macos-x86_64) arch=x86_64 ;;
+            *) arch=arm64 ;;
+          esac
+          case "$kind" in
+            "Mach-O 64-bit executable $arch"*) ;;
+            *) fail "Contents/MacOS/$exe is not a Mach-O $arch executable: $kind" ;;
+          esac
+          # What the bundle promises, in Info.plist, and what its programs
+          # ask for: both printed, and the second also checked by
+          # build_app.sh. The proof that the oldest macOS is real.
+          echo "LSMinimumSystemVersion: $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")"
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" = "${{ matrix.macos_min }}" ] ||
+            fail "LSMinimumSystemVersion is not ${{ matrix.macos_min }}"
+          find "$app" -type f -print0 | xargs -0 file | grep 'Mach-O' | cut -d: -f1 | while IFS= read -r f; do
+            echo "$(vtool -show-build "$f" 2>/dev/null | awk '$1 == "minos" || $1 == "version" {print "minos " $2; exit}') $f"
+          done | sort | uniq -c | sort -rn | head -40
+
+          # The serial library, from inside the bundle, as on Linux.
+          serial=$(RELEASE_TMP="$RUNNER_TEMP/arkab-eval" "$app/Contents/Resources/app/bin/arkab" \
+            eval 'IO.puts(Arkab.Transport.Uart.available?())' | tail -n 1)
+          [ "$serial" = true ] || fail "the serial library does not load: $serial"
+
+          "$launcher" --headless > "$RUNNER_TEMP/arkab.log" 2>&1 &
+          pid=$!
+
+          body=""
+          for _ in $(seq 1 60); do
+            if body=$(curl -fsS --max-time 5 "http://127.0.0.1:$PORT/help" 2>/dev/null); then break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 2
+          done
+
+          case "$body" in
+            *'id="help"'*) echo "the app serves its help page" ;;
+            *) echo "::error::the app did not serve a page"
+               cat "$RUNNER_TEMP/arkab.log" || true
+               kill "$pid" 2>/dev/null || true
+               exit 1 ;;
+          esac
+
+          # `lsof`, not `ss`: the macOS image has no iproute2.
+          listeners=$(lsof -nP -iTCP -sTCP:LISTEN)
+          echo "$listeners"
+          if echo "$listeners" | awk 'NR>1{print $9}' | grep -q ':4369$'; then
+            fail "epmd is listening: Erlang distribution is on"
+          fi
+          beam=$(echo "$listeners" | awk 'NR>1 && $1 ~ /beam/ {print $9}' | sort -u)
+          [ "$beam" = "*:$PORT" ] ||
+            fail "the program listens on '$beam', not on *:$PORT alone"
+
+          "$launcher" --headless > "$RUNNER_TEMP/arkab-second.log" 2>&1 &
+          second=$!
+          for _ in $(seq 1 15); do
+            kill -0 "$second" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$second" 2>/dev/null; then
+            fail "a second start did not leave; it would have been a second server"
+            kill "$second" 2>/dev/null || true
+          fi
+
+          kill -TERM "$pid" 2>/dev/null || true
+          for _ in $(seq 1 30); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$pid" 2>/dev/null; then fail "the launcher did not stop within 30 seconds"; fi
+          if pgrep -fl "$check"; then
+            fail "something from the app is still running after the launcher stopped"
+            pkill -9 -f "$check" || true
+          fi
+
+          chmod -R u+w "$app"
+          codesign --verify --deep --strict "$app" ||
+            fail "the bundle's seal is broken: something was written into the app"
+          [ -f "$ARKAB_DATA/arkab.db" ] || fail "no database in the data directory"
+
+          [ "$status" = 0 ] || cat "$RUNNER_TEMP/arkab.log" || true
+          exit "$status"
+
+      # Only for a release: anybody can download these.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.plan.outputs.publish == 'true'
+        with:
+          name: release_assets_${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only job that can write to the repository. `needs: build`: nothing
+  # is published unless every target built and answered.
+  release:
+    name: Publish the release
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      # Keyless attestation: the OIDC token and the right to store the result.
+      id-token: write
+      attestations: write
+
+    steps:
+      # Not actions/checkout: it prints the title of the commit it fetched.
+      - name: Fetch the source
+        shell: bash
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SOURCE_TOKEN }}@github.com/teapot-chess/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/teapot-chess/
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 https://github.com/teapot-chess/arkab-next.git "$SHA"
+          git checkout -q FETCH_HEAD
+          rm -f .git/FETCH_HEAD
+
+      - name: The notes for this version
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: sh tools/release_notes.sh "$VERSION" > release_notes.md
+
+      - name: Collect every target's files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release_assets_*
+          merge-multiple: true
+          path: dist
+
+      # Everything the download page and the two updaters will ask for by
+      # name. One missing is a release that half works; better none.
+      - name: Check the set is complete, and sum it
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          WITHOUT_MAC: ${{ inputs.without_mac }}
+        run: |
+          set -euo pipefail
+          cd dist
+
+          macs="arkab-macos-aarch64.zip arkab-macos-x86_64.zip"
+          [ "$WITHOUT_MAC" = true ] && macs=""
+          for needed in \
+            Arkab-Setup.exe \
+            arkab-windows-x86_64-portable.zip \
+            arkab-linux-x86_64.tar.gz \
+            arkab-linux-aarch64.tar.gz \
+            $macs \
+            install.sh update.sh uninstall.sh \
+            releases.win.json \
+            "ArkabApp-${VERSION}-full.nupkg"; do
+            [ -s "$needed" ] || { echo "::error::missing from the release: $needed"; exit 1; }
+          done
+
+          # update.sh and install.sh check their download against this file.
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+          ls -lh
+
+      # Signed build provenance, keyless: GitHub's own OIDC token, recorded in
+      # the Sigstore transparency log, so there is no maintainer-held key to
+      # lose or leak. Covers every file attached below and SHA256SUMS itself.
+      # Check with: gh attestation verify <file> --repo teapot-chess/Arkab
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*
+
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          # The action makes this tag, on this repository's main.
+          tag_name: ${{ needs.plan.outputs.tag }}
+          name: Arkab ${{ needs.plan.outputs.version }}
+          body_path: release_notes.md
+          files: dist/*
+          fail_on_unmatched_files: true
+
+      # GitHub has answered "500" to a release it then created anyway; the
+      # action tried again and left empty drafts with the same tag. Only
+      # drafts, only this tag, only without files, and only once a published
+      # release exists.
+      - name: Remove empty duplicate drafts for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100")
+          published=$(echo "$releases" | jq --arg tag "$TAG" '[.[] | select(.tag_name == $tag and (.draft | not))] | length')
+          if [ "$published" -lt 1 ]; then
+            echo "No published release for ${TAG} - leaving every draft alone."
+            exit 0
+          fi
+          echo "$releases" |
+            jq -r --arg tag "$TAG" '.[] | select(.draft and .tag_name == $tag and (.assets | length) == 0) | .id' |
+            while read -r id; do
+              echo "Deleting empty duplicate draft ${id} for ${TAG}"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" ||
+                echo "::warning::could not delete empty draft ${id} for ${TAG}"
+            done
